@@ -85,6 +85,14 @@ _DEFAULTS: dict[str, Any] = {
 
     # ── Laya System 1 Karar Motoru (CPU / Fast Reflex) ──
     "enable_laya":       True,
+    # Hata üçüncü taraf paketi işaret ederse PyPI/npm/Go proxy'den kısa bilgi (engines/package_lookup.py)
+    "web_lookup_on_errors": True,
+    # Aynı paket/sürüm/derleme hatası 2 düzeltmede çözülmezse hatayı internette ara (engines/stuck_search.py)
+    "web_search_when_stuck": True,
+    # Testleri/kurulumları bubblewrap kum havuzunda koş (yalnızca proje, /tmp ve önbellekler yazılabilir): auto | off
+    "sandbox_tests": "auto",
+    # Ajanın kendi isteğiyle bilgi alması: off | tags ([SEARCH]/[DOCS]/[GRAPH], 2 tur) | focused ([DOCS]/[GRAPH], 1 tur)
+    "agent_tools": "off",
     "laya_model":        "convaiinnovations/laya",
     "laya_device":       "cpu",
 

@@ -89,6 +89,10 @@ HINTS: list = [
      "listening). Typical cause: server.close() written right after describe()/test() calls; those only REGISTER "
      "tests, they run later. Start the server in before() (await the 'listening' event) and close it in after() "
      "of the same describe; never call close() at the end of a function that only registers tests."),
+    (r"Read-only file system|EROFS",
+     "HINT: tests run in a sandbox: only the project folder and a temporary directory are writable. Write files "
+     "under pytest's tmp_path / tempfile.mkdtemp(), Go's t.TempDir(), Node's fs.mkdtempSync(os.tmpdir()), or inside "
+     "the project; never write to the home directory or system paths."),
     (r"test timed out after \d+ms",
      "HINT: the test never finishes: it awaits something that never happens. Typical causes: waiting for the "
      "'listening' event without calling server.listen(...), a promise that is never resolved, or a server/"
@@ -108,6 +112,11 @@ def get_hints(error_text: str, limit: int = 3) -> list:
             continue
         if len(out) >= limit:
             break
+    try:   # üçüncü taraf paket hatası: resmi kayıttan (PyPI/npm/Go proxy) kısa bilgi
+        from package_lookup import package_hints
+        out += [h for h in package_hints(error_text) if h not in out]
+    except Exception:
+        pass
     return out
 
 

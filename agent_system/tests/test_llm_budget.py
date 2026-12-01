@@ -325,3 +325,23 @@ def test_call_llm_sends_prefixed_model_to_its_provider(monkeypatch):
 def test_prefixed_model_uses_its_providers_context_window():
     assert llm_client.get_model_context_window("llama_cpp:Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M") == 16384
     assert llm_client.get_model_context_window("llama_cpp:bilinmeyen-model") == 32768
+
+
+def test_empty_reply_cut_at_token_limit_retries_with_thinking_off(monkeypatch):
+    """LiteLLM llama-server'ın reasoning_content akışını iletmeyebilir; boş cevap + finish_reason=length yeter."""
+    from types import SimpleNamespace as NS
+    monkeypatch.setitem(settings._data, "think_mode", True)
+    monkeypatch.setitem(llm_client.LLM_PARAMS, "api_base", "http://127.0.0.1:8080/v1")
+    monkeypatch.setattr(llm_client.time, "sleep", lambda s: None)
+    bodies = []
+
+    def fake_completion(**kw):
+        bodies.append(kw.get("extra_body"))
+        on = (kw.get("extra_body") or {}).get("chat_template_kwargs", {}).get("enable_thinking", True)
+        if on:
+            return iter([NS(choices=[NS(delta=NS(content=None), finish_reason=None)]),
+                         NS(choices=[NS(delta=NS(content=None), finish_reason="length")])])
+        return iter([NS(choices=[NS(delta=NS(content="plan"), finish_reason="stop")])])
+    monkeypatch.setattr(llm_client, "completion", fake_completion)
+    assert llm_client.call_llm("product_manager", "s", "u", model="openai/Qwen-27B", max_retries=5) == "plan"
+    assert len(bodies) == 2 and bodies[1] == {"chat_template_kwargs": {"enable_thinking": False}}

@@ -596,6 +596,7 @@ class ProgressTracker:
         self.strategy_failures = 0
         self.best_passed: int | None = None
         self.best_fe: int | None = None      # en iyi (failed + errors)
+        self.best_fe_passed: int = 0         # en iyi failed+errors görüldüğünde geçen sayı (test silerek "ilerleme" olmasın)
         self.best_counts: dict | None = None
         self.last_counts: dict | None = None
         self.prev_set: set | None = None
@@ -659,9 +660,11 @@ class ProgressTracker:
         elif counts is not None and self.best_passed is not None and self.best_fe is not None:
             # EN İYİ sonuca karşı: dalgalanma (geri düşüp toparlanma) ilerleme sayılmaz
             fe = counts["failed"] + counts["errors"]
+            # Geçen sayının artması tek başına ilerleme değil: QA her turda test ekleyince geçen de artar
+            # (17/18 -> 23/32 -> 24/49: başarısızlar 1'den 25'e çıkarken "ilerliyor" sayılıyordu).
             progress = (
-                counts["passed"] > self.best_passed
-                or (fe < self.best_fe and counts["passed"] >= self.best_passed)
+                (counts["passed"] > self.best_passed and fe <= self.best_fe)
+                or (fe < self.best_fe and counts["passed"] >= self.best_fe_passed)
             )
         else:
             shrank = cur < self.prev_set
@@ -679,8 +682,8 @@ class ProgressTracker:
             fe = counts["failed"] + counts["errors"]
             if self.best_passed is None or counts["passed"] > self.best_passed:
                 self.best_passed = counts["passed"]
-            if self.best_fe is None or fe < self.best_fe:
-                self.best_fe = fe
+            if self.best_fe is None or fe < self.best_fe or (fe == self.best_fe and counts["passed"] > self.best_fe_passed):
+                self.best_fe, self.best_fe_passed = fe, counts["passed"]
             self.last_counts = counts
             best = self.best_counts
             if best is None or (counts["passed"], -fe) > (best["passed"], -best["failed"] - best["errors"]):
@@ -1938,6 +1941,11 @@ def run_pipeline(
                         if qa_fail_streak >= 2 and "STUCK_ALERT" not in context:
                             hint = _STUCK_HINTS[stuck_hint_idx % len(_STUCK_HINTS)]
                             stuck_hint_idx += 1
+                            try:   # paket/sürüm/derleme hatası 2 turdur çözülmediyse internette ara
+                                from stuck_search import search_block
+                                hint += search_block(err_text)
+                            except Exception:
+                                pass
                             context["STUCK_ALERT"] = hint
                             qa_fail_streak = 0
 

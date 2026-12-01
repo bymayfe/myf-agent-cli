@@ -10,6 +10,9 @@ import shutil
 import tempfile
 
 _TMP_PROJECTS = tempfile.mkdtemp(prefix="myf_test_projects_")
+os.environ["MYF_NO_WEB_LOOKUP"] = "1"
+if not os.environ.get("MYF_TEST_SANDBOX"):   # MYF_TEST_SANDBOX=1: gerçek koşu testleri kum havuzunda
+    os.environ["MYF_NO_SANDBOX"] = "1"   # komut biçimini doğrulayan testler için; test_sandbox.py kum havuzunu açar   # testler ağa çıkmasın (package_lookup testleri sahte fetch verir)
 os.environ["MYF_PROJECTS_DIR"] = _TMP_PROJECTS
 atexit.register(shutil.rmtree, _TMP_PROJECTS, ignore_errors=True)
 

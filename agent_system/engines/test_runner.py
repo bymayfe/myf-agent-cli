@@ -53,7 +53,7 @@ def _ensure_project_venv(out_path: Path) -> tuple[str | None, str]:
     logger.info("Proje venv'i olusturuluyor (taban Python %s): %s",
                 sys.version.split()[0], out_path / ".venv")
     try:
-        res = subprocess.run(
+        res = _sbx_run(
             [sys.executable, "-m", "venv", str(out_path / ".venv")],
             cwd=str(out_path), capture_output=True, text=True, timeout=VENV_TIMEOUT,
         )
@@ -96,7 +96,7 @@ def _save_deps_state(out_path: Path, state: dict) -> None:
 
 def _pip_install(py: str, out_path: Path, pkgs: list[str]) -> tuple[bool, str]:
     try:
-        res = subprocess.run(
+        res = _sbx_run(
             [py, "-m", "pip", "install"] + pkgs,
             cwd=str(out_path), capture_output=True, text=True, timeout=PIP_TIMEOUT,
         )
@@ -153,7 +153,7 @@ def _link_harness_site(py: str) -> bool:
     Yalnızca aynı Python sürümünde (venv harness yorumlayıcısıyla açıldığında) yapılır."""
     import site
     try:
-        res = subprocess.run([py, "-c", "import sys,sysconfig;print(sys.version_info[:2]);"
+        res = _sbx_run([py, "-c", "import sys,sysconfig;print(sys.version_info[:2]);"
                               "print(sysconfig.get_paths()['purelib'])"],
                              capture_output=True, text=True, timeout=30)
         ver, purelib = (res.stdout.strip().splitlines() + ["", ""])[:2]
@@ -185,7 +185,7 @@ def _offline_importable(py: str, out_path: Path, err: str, pkgs: list[str]) -> b
         return False
     mods = [_import_name(p) for p in pkgs]
     try:
-        chk = subprocess.run([py, "-c", "import importlib,sys\nfor m in sys.argv[1:]: importlib.import_module(m)"] + mods,
+        chk = _sbx_run([py, "-c", "import importlib,sys\nfor m in sys.argv[1:]: importlib.import_module(m)"] + mods,
                              cwd=str(out_path), capture_output=True, text=True, timeout=60)
     except Exception:
         return False
@@ -403,7 +403,7 @@ def _ensure_go_mod(out_path: Path, env: dict) -> None:
         if module:
             break
     module = module or re.sub(r"[^A-Za-z0-9_\-]", "", out_path.name.lower()) or "app"
-    subprocess.run(["go", "mod", "init", module], cwd=str(out_path), capture_output=True, text=True,
+    _sbx_run(["go", "mod", "init", module], cwd=str(out_path), capture_output=True, text=True,
                    timeout=60, env=env)
     logger.info("[test_runner] go.mod yoktu, 'go mod init %s' çalıştırıldı.", module)
 
@@ -513,6 +513,17 @@ def _foreign_pytest_plugin_flags(out_path: Path) -> list:
             pass
     return [a for plug, names in _FOREIGN_PYTEST_PLUGINS.items()
             if not any(n in text for n in names) for a in ("-p", f"no:{plug}")]
+
+
+def _sbx_run(cmd, *args, **kwargs):
+    """subprocess.run + kum havuzu: proje klasöründe (cwd) çalışan komutlar bwrap içinde koşar
+    (engines/sandbox.py; ev dizini ve sistem salt-okunur). Kum havuzu kapalı/yoksa düz subprocess.run."""
+    try:
+        from sandbox import wrap
+        cmd = wrap(cmd, kwargs.get("cwd"))
+    except Exception as exc:
+        logger.debug("sandbox atlandı: %s", exc)
+    return subprocess.run(cmd, *args, **kwargs)
 
 
 _JS_CONST_RE = re.compile(r"TypeError[^\n]*: Assignment to constant variable\.[\s\S]*?\n\s+at (?:[^\n(]*\()?(?:file://)?([^\s():]+\.[cm]?[jt]sx?):(\d+):\d+")
@@ -835,7 +846,7 @@ class CodeVerifier:
         for py_file in py_files:
             rel_name = str(py_file.relative_to(out_path)).replace("\\", "/")
             try:
-                res = subprocess.run(
+                res = _sbx_run(
                     [sys.executable, "-m", "py_compile", str(py_file)],
                     capture_output=True,
                     text=True,
@@ -984,7 +995,7 @@ class CodeVerifier:
             # pytest proje venv'inde yoksa kur (requirements'ta olmasa bile)
             if is_test and venv_ready:
                 try:
-                    chk = subprocess.run([proj_py, "-c", "import pytest"], cwd=str(out_path),
+                    chk = _sbx_run([proj_py, "-c", "import pytest"], cwd=str(out_path),
                                          capture_output=True, text=True, timeout=30)
                     if chk.returncode != 0:
                         ok_p, err_p = _pip_install(proj_py, out_path, ["pytest"])
@@ -1033,7 +1044,7 @@ class CodeVerifier:
                 # Test bazlı sonuçlar (myf_pytest_plugin): QA'nın geçen testleri yeniden yazmasına karşı koruma için
                 env["MYF_PYTEST_OUTCOMES"] = str(out_path / ".myfcli" / "test_outcomes.json")
                 _before = _project_files(out_path) if is_test else None
-                res = subprocess.run(
+                res = _sbx_run(
                     run_args,
                     cwd=str(out_path),
                     capture_output=True,
@@ -1086,7 +1097,7 @@ class CodeVerifier:
                                 if pkg_ok and not is_internal and venv_ready:
                                     try:
                                         logger.info("[TEST_RUNNER] Eksik 3. parti paket tespit edildi: %s, pip install deneniyor...", top_pkg)
-                                        pip_try = subprocess.run(
+                                        pip_try = _sbx_run(
                                             [proj_py, "-m", "pip", "install", top_pkg],
                                             cwd=str(out_path),
                                             capture_output=True,
@@ -1095,7 +1106,7 @@ class CodeVerifier:
                                         )
                                         if pip_try.returncode == 0:
                                             _append_requirement(out_path, top_pkg)
-                                            res = subprocess.run(
+                                            res = _sbx_run(
                                                 run_args,
                                                 cwd=str(out_path),
                                                 capture_output=True,
@@ -1221,7 +1232,7 @@ class CodeVerifier:
                         if not mod_name:
                             continue
                         try:
-                            imp_res = subprocess.run(
+                            imp_res = _sbx_run(
                                 [proj_py, "-c", f"import {mod_name}"],
                                 cwd=str(out_path),
                                 capture_output=True,
@@ -1247,7 +1258,7 @@ class CodeVerifier:
                         for entry_file in entry_candidates:
                             try:
                                 base_args, base_cmd = _get_entry_exec_args(entry_file, out_path, proj_py)
-                                dry_res = subprocess.run(
+                                dry_res = _sbx_run(
                                     base_args + ["--help"],
                                     cwd=str(out_path),
                                     capture_output=True,
@@ -1288,7 +1299,7 @@ class CodeVerifier:
                                         cmds_to_test = [base_args + [str(temp_smoke_file)]]
 
                                     for cmd_args in cmds_to_test:
-                                        smoke_res = subprocess.run(
+                                        smoke_res = _sbx_run(
                                             cmd_args,
                                             cwd=str(out_path),
                                             capture_output=True,
@@ -1385,8 +1396,8 @@ class CodeVerifier:
         if has_deps and not node_modules.exists():
             if permission_manager.check_permission("run_command", "npm install", agent_name="system_test"):
                 try:
-                    inst_res = subprocess.run(
-                        ["npm", "install", "--no-audit", "--no-fund"],
+                    inst_res = _sbx_run(
+                        ["npm", "install", "--no-audit", "--no-fund", "--ignore-scripts"],   # postinstall vb. koşmaz
                         cwd=str(out_path), capture_output=True, text=True, timeout=240,
                     )
                     if inst_res.returncode != 0:
@@ -1411,7 +1422,7 @@ class CodeVerifier:
         # 1. TypeScript tip/sozdizim kontrolu
         if (out_path / "tsconfig.json").exists() and (node_modules / "typescript").exists():
             try:
-                tsc_res = subprocess.run(
+                tsc_res = _sbx_run(
                     ["npx", "--no-install", "tsc", "--noEmit"],
                     cwd=str(out_path), capture_output=True, text=True, timeout=120,
                 )
@@ -1464,7 +1475,7 @@ class CodeVerifier:
                 logger.debug("node reporter eklenemedi: %s", exc)
         try:
             for _ in range(4):
-                test_res = subprocess.run(cmd, cwd=str(out_path), capture_output=True, text=True,
+                test_res = _sbx_run(cmd, cwd=str(out_path), capture_output=True, text=True,
                                           timeout=180, env=env)
                 _out = (test_res.stdout or "") + "\n" + (test_res.stderr or "")
                 fixed = js_fix_const_assign(out_path, _out) + js_fix_orphan_tests(out_path, _out)
@@ -1512,7 +1523,7 @@ class CodeVerifier:
         _file_fails = re.findall(r"^✖ ((?:[\w.\-]+/)*[\w.\-]+\.[cm]?js) \(", text, re.M)
         for _ff in list(dict.fromkeys(_file_fails))[:2]:
             try:
-                _fr = subprocess.run(["node", _ff], cwd=str(out_path), capture_output=True, text=True,
+                _fr = _sbx_run(["node", _ff], cwd=str(out_path), capture_output=True, text=True,
                                      timeout=30, env=env)
                 _ftxt = "\n".join(l for l in ((_fr.stdout or "") + (_fr.stderr or "")).splitlines()
                                   if not _JS_NOISE_RE.search(l))
@@ -1545,7 +1556,7 @@ class CodeVerifier:
             results["verified"] = False
             return results
         try:
-            res = subprocess.run(
+            res = _sbx_run(
                 ["cargo", "check", "--message-format=short"],
                 cwd=str(out_path), capture_output=True, text=True, timeout=120,
             )
@@ -1588,30 +1599,35 @@ class CodeVerifier:
                 logger.info("[test_runner] Go paket adı düzeltildi: %s", _pk)
                 results["autofixed"] = [sub + f for f in _pk]
             import tempfile
-            _bin_dir = tempfile.mkdtemp(prefix="myf_gobuild_")
+            try:   # kum havuzu açıksa derleme çıktısı onun yazılabilir geçici klasörüne
+                from sandbox import enabled as _sbx_on, _private_tmp
+                _tmp_parent = _private_tmp() if _sbx_on() else None
+            except Exception:
+                _tmp_parent = None
+            _bin_dir = tempfile.mkdtemp(prefix="myf_gobuild_", dir=_tmp_parent)
             # ikili proje klasörüne yazılmasın; ana paket yoksa `-o dizin` hata verir (o durumda ikili de üretilmez)
             _has_main = any(re.search(r"^package main\b", f.read_text(encoding="utf-8", errors="replace"), re.M)
                             for f in go_dir.rglob("*.go") if not f.name.endswith("_test.go"))
             build_cmd = ["go", "build", "-o", _bin_dir + os.sep, "./..."] if _has_main else ["go", "build", "./..."]
-            res = subprocess.run(build_cmd, cwd=str(go_dir), capture_output=True,
+            res = _sbx_run(build_cmd, cwd=str(go_dir), capture_output=True,
                                  text=True, timeout=180, env=env)
             if res.returncode != 0 and _GO_TIDY_RE.search(res.stderr or ""):
-                subprocess.run(["go", "mod", "tidy"], cwd=str(go_dir), capture_output=True, text=True,
+                _sbx_run(["go", "mod", "tidy"], cwd=str(go_dir), capture_output=True, text=True,
                                timeout=180, env=env)
-                res = subprocess.run(build_cmd, cwd=str(go_dir), capture_output=True,
+                res = _sbx_run(build_cmd, cwd=str(go_dir), capture_output=True,
                                      text=True, timeout=180, env=env)
             # Import hatalarını (kullanılmayan / eksik standart paket) deterministik düzelt; test dosyaları da
             # derlensin diye hiç test koşmayan `go test -run ^$` (testleri de derler) çıktısı kullanılır.
             for _ in range(3):
-                vet = subprocess.run(["go", "test", "-count=1", "-run", "^$", "./..."], cwd=str(go_dir),
+                vet = _sbx_run(["go", "test", "-count=1", "-run", "^$", "./..."], cwd=str(go_dir),
                                      capture_output=True, text=True, timeout=180, env=env)
                 fixed = go_fix_imports(go_dir, (vet.stdout or "") + (vet.stderr or "") + (res.stderr or ""))
                 if not fixed:
                     break
                 logger.info("[test_runner] Go import düzeltmesi: %s", fixed)
-                subprocess.run(["gofmt", "-w", *fixed], cwd=str(go_dir), capture_output=True, timeout=60)
+                _sbx_run(["gofmt", "-w", *fixed], cwd=str(go_dir), capture_output=True, timeout=60)
                 results.setdefault("autofixed", []).extend(sub + f for f in fixed if sub + f not in results.get("autofixed", []))
-                res = subprocess.run(build_cmd, cwd=str(go_dir), capture_output=True,
+                res = _sbx_run(build_cmd, cwd=str(go_dir), capture_output=True,
                                      text=True, timeout=180, env=env)
             import shutil as _sh
             _sh.rmtree(_bin_dir, ignore_errors=True)
@@ -1629,7 +1645,7 @@ class CodeVerifier:
                 results["no_tests"] = True
                 results["output"] = "go build ./... basarili; *_test.go yok."
                 return results
-            tres = subprocess.run(["go", "test", "-json", "-count=1", "./..."], cwd=str(go_dir),
+            tres = _sbx_run(["go", "test", "-json", "-count=1", "./..."], cwd=str(go_dir),
                                   capture_output=True, text=True, timeout=300, env=env)
         except FileNotFoundError:
             results["verified"] = False
@@ -1651,7 +1667,7 @@ class CodeVerifier:
             if not pat:
                 break
             try:
-                again = subprocess.run(["go", "test", "-json", "-count=1", "-skip", pat, "./..."], cwd=str(go_dir),
+                again = _sbx_run(["go", "test", "-json", "-count=1", "-skip", pat, "./..."], cwd=str(go_dir),
                                        capture_output=True, text=True, timeout=300, env=env)
             except (subprocess.TimeoutExpired, FileNotFoundError):
                 break
@@ -1693,6 +1709,28 @@ def run_code_verification_tests(output_dir: str) -> dict:
     sadece "bu dil icin fiziksel dogrulama motoru henuz yok" anlamina gelir.
     """
     out_path = Path(output_dir)
+    try:
+        from package_lookup import set_project
+        set_project(out_path)   # paket ipuçları yerel modülleri PyPI/npm paketi sanmasın
+    except Exception:
+        pass
+
+    # 0. Güvenlik: model yazımı kod/script'te kök/ev dizini silme, sudo, `curl | sh` varsa test KOŞULMAZ
+    try:
+        from command_guard import scan_project, scan_package_scripts, refusal
+        _hits = scan_project(out_path)
+        if (out_path / "package.json").exists():
+            try:
+                _hits += scan_package_scripts(json.loads((out_path / "package.json").read_text(encoding="utf-8")).get("scripts") or {})
+            except (OSError, ValueError, AttributeError):
+                pass
+        if _hits:
+            logger.warning("[test_runner] Güvenlik reddi: %s", _hits)
+            return {"syntax_ok": True, "executed": False, "verified": True, "error": refusal(_hits),
+                    "error_type": "security", "output": "", "file": _hits[0][0].split(":")[0],
+                    "passed": 0, "failed": 0, "errors": 1}
+    except Exception as exc:
+        logger.debug("command_guard atlandı: %s", exc)
 
     # 1. Gerçek proje kaynak .py dosyalarını ara (.myfcli, .venv, node_modules, .git, temp klasörleri hariç)
     genuine_py_files = [

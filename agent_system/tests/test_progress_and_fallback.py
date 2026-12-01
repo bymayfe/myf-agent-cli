@@ -262,3 +262,22 @@ def test_progress_emit_reflects_action_taken():
     with patch("event_bus.current", return_value=object()), patch("event_bus.emit", side_effect=lambda *a, **k: seen.append(k)):
         t.emit(r, "continue")
     assert seen and seen[0]["action"] == "continue"
+
+
+def test_more_passing_tests_with_more_failures_is_not_progress():
+    """QA test ekledikçe geçen sayı artar ama başarısızlar da artar: ilerleme değil (dep4on_pyyamlcfg)."""
+    from main import ProgressTracker
+    t = ProgressTracker(strategy_after=4, stop_after=8)
+    t.observe("E fail", {"passed": 17, "failed": 1, "errors": 0})
+    r = t.observe("E fail", {"passed": 22, "failed": 8, "errors": 0})
+    assert r["progress"] is False and r["no_progress"] == 1
+    r = t.observe("E fail", {"passed": 24, "failed": 25, "errors": 0})
+    assert r["progress"] is False and r["no_progress"] == 2
+    assert t.observe("E fail", {"passed": 18, "failed": 0, "errors": 0})["progress"] is True
+
+
+def test_fewer_failures_by_deleting_tests_is_not_progress():
+    from main import ProgressTracker
+    t = ProgressTracker(strategy_after=4, stop_after=8)
+    t.observe("E fail", {"passed": 10, "failed": 3, "errors": 0})
+    assert t.observe("E fail", {"passed": 6, "failed": 1, "errors": 0})["progress"] is False

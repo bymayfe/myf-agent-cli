@@ -538,6 +538,44 @@ def call_llm(
     fallback_models: Optional[list[str]] = None,
     temperature: Optional[float] = None,
 ) -> str:
+    """call_llm + isteğe bağlı ajan araçları (settings `agent_tools`: off | tags | focused).
+    Ajan yalnızca [DOCS: ...]/[GRAPH: ...]/[SEARCH: ...] satırlarıyla cevap verirse harness bunları yanıtlar ve
+    aynı ajanı sonuçlarla yeniden çağırır (engines/agent_tools.py)."""
+    kw = dict(model=model, max_retries=max_retries, retry_delay=retry_delay,
+              fallback_models=fallback_models, temperature=temperature)
+    try:
+        import agent_tools
+        m = agent_tools.mode()
+    except Exception:
+        m = "off"
+    if m == "off":
+        return _call_llm_raw(agent_name, system_prompt, user_prompt, **kw)
+    sys_p = system_prompt + agent_tools.instructions(m)
+    usr_p = user_prompt
+    rounds = agent_tools.MODES[m]["rounds"]
+    out = ""
+    for r in range(rounds + 1):
+        out = _call_llm_raw(agent_name, sys_p, usr_p, **kw)
+        reqs = agent_tools.requests_in(out, m) if r < rounds else []
+        if not reqs:
+            break
+        logger.info("[%s] ajan araç isteği (tur %d): %s", agent_name, r + 1, reqs)
+        print(f"  [{agent_name}] 🔎 araç isteği: " + ", ".join(f"{k}: {a}" for k, a in reqs))
+        usr_p = usr_p + agent_tools.results_block(reqs, final=(r + 1 >= rounds))
+    stripped = agent_tools.strip_tags(out)
+    return stripped if stripped.strip() else out
+
+
+def _call_llm_raw(
+    agent_name: str,
+    system_prompt: str,
+    user_prompt: str,
+    model: Optional[str] = None,
+    max_retries: int = 3,
+    retry_delay: float = 5.0,
+    fallback_models: Optional[list[str]] = None,
+    temperature: Optional[float] = None,
+) -> str:
     """
     LLM'e senkron istek gönder ve metin yanıtı döndür. temperature verilirse ayardaki değerin yerine geçer.
     Model context window kontrolü, kurtarılamaz system prompt taşmasında fallback'e geçiş
@@ -612,10 +650,12 @@ def call_llm(
         think_on = think_enabled_for(agent_name)
         think_forced_off = False   # düşünme tüm bütçeyi yiyip boş cevap verdiyse sonraki denemelerde kapalı
         think_seen = [0]
+        hit_length = [False]   # üretim token sınırında kesildi (LiteLLM düşünme akışını iletmese de görünür)
 
         for attempt in range(1, max_retries + 1):
             _cancel_point()
             think_seen[0] = 0
+            hit_length[0] = False
             try:
                 logger.info(
                     "[%s] → model=%s | attempt=%d | sys=%d tok | user=%d tok",
@@ -706,6 +746,8 @@ def call_llm(
                             resp_iter = iter(response)
                             first_chunk = next(resp_iter, None)
 
+                        if first_chunk and first_chunk.choices and getattr(first_chunk.choices[0], "finish_reason", None) == "length":
+                            hit_length[0] = True
                         if first_chunk:
                             d = (
                                 first_chunk.choices[0].delta.content
@@ -720,6 +762,8 @@ def call_llm(
                         model_label = "Yerel model" if is_local else "Model"
 
                         for chunk in resp_iter:
+                            if chunk.choices and getattr(chunk.choices[0], "finish_reason", None) == "length":
+                                hit_length[0] = True
                             delta = chunk.choices[0].delta if chunk.choices and hasattr(chunk.choices[0], "delta") else None
                             if delta:
                                 if getattr(delta, "reasoning_content", None) or getattr(delta, "thinking", None):
@@ -749,15 +793,17 @@ def call_llm(
                         with ColdStartWatcher(current_model, api_base=api_base):
                             response = completion(**completion_kwargs)
                         content = response.choices[0].message.content
+                        hit_length[0] = getattr(response.choices[0], "finish_reason", None) == "length"
 
                 print(f"  [{agent_name}] Yanit alindi.")
 
                 if not content or not content.strip():
-                    if think_seen[0] and not think_forced_off:
+                    if (think_seen[0] or hit_length[0]) and not think_forced_off:
                         # Aynı isteği tekrarlamak aynı sonucu verir: model tüm çıktı bütçesini düşünmeye harcadı.
                         think_on, think_forced_off = False, True
                         raise ThinkBudgetExhausted(
-                            f"LLM tüm çıktı bütçesini düşünmeye harcadı ({think_seen[0]} parça), cevap boş; "
+                            f"LLM tüm çıktı bütçesini düşünmeye harcadı (düşünme parçası: {think_seen[0]}, "
+                            f"token sınırı: {'evet' if hit_length[0] else 'hayır'}), cevap boş; "
                             "sonraki deneme düşünme kapalı yapılacak.")
                     raise ValueError("LLM bos veya 0 karakterli yanit dondu.")
 

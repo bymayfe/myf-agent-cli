@@ -758,6 +758,12 @@ class Fix:
 
         with self._lock:
             count = self._error_counts.get(sig, 1)
+        if count >= 3:   # aynı hata 2 düzeltme denemesinden sağ çıktı: bilgi eksikliği türündeyse internette ara
+            try:
+                from stuck_search import search_block
+                error_log += search_block(error_log)
+            except Exception:
+                pass
 
         # Laya Karar Motoru Hata Analizi ve Teşhisi (~30ms)
         # Güven eşiği: Laya sınıflandırması bu eşiğin altındaysa, kategoriye göre dar bir
