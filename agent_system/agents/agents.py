@@ -7,13 +7,14 @@ Sabit 5-agent sistemi yerine tamamen dinamik CRUD destekli yaklasim.
 
 from __future__ import annotations
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 _HERE = Path(__file__).parent
-_CONFIG_PATH    = _HERE / "agents_config.json"
+_CONFIG_PATH    = Path(os.environ["MYF_AGENTS_FILE"]) if os.environ.get("MYF_AGENTS_FILE") else _HERE / "agents_config.json"
 _TEMPLATES_PATH = _HERE / "role_templates.json"
 
 
@@ -115,6 +116,111 @@ def load_agents(enabled_only: bool = True) -> list[AgentDefinition]:
 # Prompt olusturma (dinamik)
 # ─────────────────────────────────────────────
 
+
+_CONTRACT_HDR = re.compile(r"^#{1,4}\s*\d*\.?\s*(Arayüz Sözleşmesi|Interface Contract)", re.I | re.M)
+
+
+def _truncate_keep_contract(text: str, max_len: int, contract_cap: int = 2500) -> str:
+    """Mimari dokümanı kısaltırken Arayüz Sözleşmesi bölümünü korur
+    (küçük modeller dosyalar arası isim tutarlılığını bu bölümden alır).
+    Sözleşme en fazla min(contract_cap, uzunluk, max_len'in %60'ı) kadar yer alır;
+    sonuç ('...[truncated]' notu hariç) max_len'i aşmaz."""
+    if len(text) <= max_len:
+        return text
+    m = _CONTRACT_HDR.search(text)
+    if not m:
+        return text[:max_len] + "\n...[truncated]"
+    nxt = re.search(r"^#{1,4}\s", text[m.end():], re.M)
+    end = m.end() + nxt.start() if nxt else len(text)
+    contract = text[m.start():end].strip()
+    contract = contract[:min(contract_cap, int(max_len * 0.6))]
+    rest = (text[:m.start()] + text[end:]).strip()
+    budget = max(0, max_len - len(contract) - 2)
+    head = rest[:budget] + ("\n...[truncated]" if len(rest) > budget else "")
+    return f"{contract}\n\n{head}".strip()
+
+
+# ─────────────────────────────────────────────
+# Context'ten turetilen karakter butceleri
+# ─────────────────────────────────────────────
+
+# Anahtar agirliklari (ilk uretim / retry). Butce bu oranlara gore paylasilir.
+_WEIGHTS_FIRST = {
+    "project_brief": 1.0, "prd": 3.0, "architecture": 4.0, "code_files": 3.0,
+    "repomap": 1.5, "codebase_graph": 1.5, "QA_FEEDBACK": 1.5, "last_test_error": 1.0,
+    "test_report": 1.5, "optimization_report": 1.0, "MISSING_FILES": 1.0, "WRITE_FEEDBACK": 2.5,
+}
+_WEIGHTS_RETRY = {
+    "project_brief": 0.5, "prd": 0.7, "architecture": 1.5, "code_files": 3.0,
+    "repomap": 1.2, "codebase_graph": 1.0, "QA_FEEDBACK": 2.0, "last_test_error": 2.0,
+    "test_report": 1.0, "optimization_report": 1.0, "MISSING_FILES": 1.0, "WRITE_FEEDBACK": 2.5,
+}
+_DEFAULT_WEIGHT = 1.0
+_MIN_KEY_CHARS = 300
+_CHARS_PER_TOKEN = 3.0
+_HEADROOM = 0.85          # system prompt + etiketler icin pay (sert tavan)
+_HARD_CEILING_CHARS = 30000
+_RETRY_SCALE = 0.6        # retry toplam butcesi ilk uretimden kucuk
+
+
+def _model_ctx_and_out(model: str) -> tuple[int, int]:
+    """(context penceresi, max_output_tokens); import/ayar hatasinda guvenli varsayilan."""
+    try:
+        from llm_client import get_model_context_window
+        ctx = int(get_model_context_window(model))
+    except Exception:
+        ctx = 8192
+    try:
+        from settings import settings
+        out = int(settings.max_output_tokens)
+    except Exception:
+        out = 4096
+    return ctx, out
+
+
+def compute_total_char_budget(ctx: int, max_out: int, retry: bool = False) -> int:
+    """(ctx - max_out - 512) * 3.0 karakter, %85 pay ile ve 30k sert tavanla."""
+    raw = max(0, (int(ctx) - int(max_out) - 512)) * _CHARS_PER_TOKEN
+    total = int(min(raw * _HEADROOM, _HARD_CEILING_CHARS))
+    if retry:
+        total = int(total * _RETRY_SCALE)
+    return max(1500, total)
+
+
+def allocate_char_limits(lengths: dict, total: int, retry: bool = False) -> dict:
+    """
+    Mevcut anahtarlara (uzunluklari `lengths`) agirliga gore pay dagitir.
+    Payindan kisa olan anahtar kendi uzunlugunu alir, artan butce digerlerine dagilir.
+    Toplam sinir `total`'i asmaz (min 300 karakter/anahtar tabani haric).
+    """
+    weights = _WEIGHTS_RETRY if retry else _WEIGHTS_FIRST
+    remaining = {k: weights.get(k, _DEFAULT_WEIGHT) for k in lengths}
+    limits: dict = {}
+    budget = float(total)
+    while remaining:
+        wsum = sum(remaining.values())
+        shares = {k: budget * w / wsum for k, w in remaining.items()}
+        small = [k for k in remaining if lengths[k] <= shares[k]]
+        if not small:
+            for k in remaining:
+                limits[k] = max(_MIN_KEY_CHARS, int(shares[k]))
+            break
+        for k in small:
+            limits[k] = lengths[k]
+            budget -= lengths[k]
+            del remaining[k]
+    return limits
+
+
+_FENCE_RE = re.compile(r"```[^\n]*\n.*?(?:```|\Z)", re.S)
+
+
+def strip_code_blocks(text: str) -> str:
+    """QA geri bildiriminden fenced kod bloklarini cikar, bulgu metnini koru."""
+    out = _FENCE_RE.sub("[kod blogu cikarildi]", text or "")
+    return re.sub(r"(\[kod blogu cikarildi\]\s*){2,}", "[kod blogu cikarildi]\n", out).strip()
+
+
 def build_agent_prompt(
     agent: AgentDefinition,
     context: dict,
@@ -130,7 +236,7 @@ def build_agent_prompt(
     allowed_keys = set(agent.expects_input or [])
     # Otomatik hata/geri bildirim anahtarlarini her zaman ekle (TUM rollere gider,
     # cunku bunlar geri bildirim niteligindedir ve her rol icin anlamlidir)
-    allowed_keys.update({"QA_FEEDBACK", "last_test_error", "STUCK_ALERT", "OPTIMIZER_FEEDBACK"})
+    allowed_keys.update({"QA_FEEDBACK", "last_test_error", "STUCK_ALERT", "OPTIMIZER_FEEDBACK", "WRITE_FEEDBACK"})
     # OPTIMIZE_MODE ve MISSING_FILES SADECE kod yazan rollere anlamlidir
     # (PM/Architect/QA/Reviewer/Doc gibi kod uretmeyen rollere gonderilmesi
     # alakasiz/yanlis yonlendirici talimat sizmasina yol acar).
@@ -139,96 +245,101 @@ def build_agent_prompt(
     if "all_previous" in allowed_keys:
         allowed_keys = set(context.keys())
 
-    is_retry = bool(context.get("QA_FEEDBACK") or context.get("last_test_error") or context.get("STUCK_ALERT"))
+    is_retry = bool(context.get("QA_FEEDBACK") or context.get("last_test_error") or context.get("STUCK_ALERT") or context.get("WRITE_FEEDBACK"))
 
     if is_retry:
-        # Döngü/Hata düzeltme modunda gereksiz doküman şişkinliğini buda,
-        # sadece cerrahi teşhis ve düzeltilecek dosyalara odaklan (VRAM koruması):
-        char_limits = {
-            "project_brief": 1000,
-            "prd": 1500,
-            "architecture": 3500,
-            "code_files": 3500,
-            "repomap": 2000,
-            "codebase_graph": 2000,
-            "QA_FEEDBACK": 3000,
-            "last_test_error": 1500,
-            "test_report": 2000,
-            "optimization_report": 2000,
-            "MISSING_FILES": 1500,
-        }
         # QA_FEEDBACK varsa mükerrer yükleri (duplicate) ayıkla:
         if "QA_FEEDBACK" in context:
             if "last_test_error" in context and context.get("last_test_error") in context.get("QA_FEEDBACK", ""):
                 allowed_keys.discard("last_test_error")
             if agent.role_type == "developer":
                 allowed_keys.discard("prd")  # Developer retry'da PRD'ye değil koda odaklanır
-                char_limits["architecture"] = 1200  # Mimariden gelen eski/hatalı kod bloklarının kopyalanmasını önle
-    else:
-        # İlk üretim adımları için dengeli sınırlar (RTX 4070 8GB VRAM koruması):
-        char_limits = {
-            "project_brief": 2000,
-            "prd": 6000,
-            "architecture": 7000,
-            "code_files": 4500,
-            "repomap": 2500,
-            "codebase_graph": 2500,
-            "QA_FEEDBACK": 3000,
-            "last_test_error": 2000,
-            "test_report": 3000,
-            "optimization_report": 2500,
-            "MISSING_FILES": 2000,
-        }
+
+    # Developer QA'nin kod bloklarini gormez (kopyalayip bozuk kodu tekrarlamasin); bulgu metni kalir
+    if agent.role_type == "developer" and context.get("QA_FEEDBACK"):
+        context = dict(context)
+        context["QA_FEEDBACK"] = strip_code_blocks(context["QA_FEEDBACK"])
+
+    # Agent task (butce hesabinda yer ayrilir)
+    task_hint = _task_hint(agent)
+    # If QA Feedback exists, enforce STRICT REPAIR constraint on developer
+    if agent.role_type == "developer" and ("QA_FEEDBACK" in context or "last_test_error" in context or "WRITE_FEEDBACK" in context):
+        task_hint = _developer_repair_hint()
+
+    # Context'ten turetilen toplam karakter butcesi
+    ctx_tokens, max_out = _model_ctx_and_out(agent.model)
+    total_budget = compute_total_char_budget(ctx_tokens, max_out, retry=is_retry)
+
+    # CURRENT FILES: karakterle de sinirli
+    files_snippet = ""
+    if current_files:
+        files_cap = max(300, min(1500, int(total_budget * 0.06)))
+        kept, used = [], 0
+        for line in current_files[:40]:
+            if used + len(line) + 1 > files_cap:
+                break
+            kept.append(line)
+            used += len(line) + 1
+        files_snippet = "\n".join(kept)
+        if len(kept) < len(current_files):
+            files_snippet += f"\n... and {len(current_files) - len(kept)} more files"
+
+    # Gorev + dosya listesi payini dus, kalani anahtarlara dagit
+    fixed = len(task_hint) + len(files_snippet)
+    ctx_budget = max(int(total_budget * 0.5), total_budget - fixed)
+
+    present = {k: v for k, v in context.items() if k in allowed_keys and v and v.strip()}
+    char_limits = allocate_char_limits({k: len(v) for k, v in present.items()}, ctx_budget, retry=is_retry)
 
     # Baglamlari sec ve ekle
     for key, value in context.items():
-        if key not in allowed_keys:
+        if key not in present:
             continue
-        if value and value.strip():
-            label = _context_label(key)
-            max_len = char_limits.get(key, 3000)
-            if len(value) > max_len:
-                snippet = value[:max_len] + "\n...[truncated]"
-            else:
-                snippet = value
-            parts.append(f"=== {label} ===\n{snippet}")
+        label = _context_label(key)
+        max_len = char_limits.get(key, _MIN_KEY_CHARS)
+        if len(value) > max_len:
+            snippet = _truncate_keep_contract(value, max_len) if key == "architecture" else value[:max_len] + "\n...[truncated]"
+        else:
+            snippet = value
+        parts.append(f"=== {label} ===\n{snippet}")
 
-    # Current files (Compact)
-    if current_files:
-        files_snippet = "\n".join(current_files[:40])
-        if len(current_files) > 40:
-            files_snippet += f"\n... and {len(current_files)-40} more files"
+    if files_snippet:
         parts.append(f"=== CURRENT FILES ===\n{files_snippet}")
 
-    # Agent task
-    task_hint = _task_hint(agent)
-    # If QA Feedback exists, enforce STRICT REPAIR constraint on developer
-    if agent.role_type == "developer" and ("QA_FEEDBACK" in context or "last_test_error" in context):
-        task_hint = (
-            "🚨 REPAIR TASK: Fix ONLY the problematic files reported in QA TEST FEEDBACK and PHYSICAL TEST ERROR.\n"
-            "Do NOT rewrite unrelated working files! If a model, method, or class has an error, fix it correctly and do NOT copy broken architectural snippets.\n\n"
-            "🔴 CRITICAL RULES FOR REPAIR:\n"
-            "1. In @dataclass models: Required fields (without default values) MUST COME FIRST. Optional fields (with default values like `id: Optional[int] = None`) MUST COME LAST.\n"
-            "2. CONTRACT PRESERVATION: Never delete existing fields/methods that other modules rely on (e.g. preserve `frequency`).\n"
-            "3. IMPORT INTEGRITY: Use real folder names from the codebase map (e.g. `from repository.habit_repository import HabitRepository`). Never invent plural/singular directory variations.\n"
-            "4. 🔴 SQLALCHEMY SINGLETON: NEVER create `db = SQLAlchemy()` inside model files (user.py, task.py, etc.)! "
-            "There must be exactly ONE `db` in the project (in `app/db.py` or `app/__init__.py`). "
-            "Model files MUST import it: `from app.db import db` or `from ..db import db`.\n"
-            "5. 🔴 FLASK APP CONTEXT IN TESTS: Test files must import `create_app` and set up app_context in setUp/tearDown. "
-            "Template: setUp → `self.app = create_app({...}); self.ctx = self.app.app_context(); self.ctx.push(); db.create_all()`. "
-            "tearDown → `db.session.remove(); db.drop_all(); self.ctx.pop()`.\n"
-            "6. Your response must ONLY contain code blocks with '# filepath: folder/file.py' (or surgical SEARCH/REPLACE blocks). No conversational filler!"
-        )
-
-
     parts.append(f"=== TASK ===\n{task_hint}")
+    # Dil kuralları en sona: küçük modeller son talimatı en iyi uygular; rol şablonundaki
+    # Python varsayımlarını (pytest, tests/, requirements.txt) geçersiz kılar.
+    if context.get("STACK_RULES"):
+        parts.append(f"=== LANGUAGE RULES (override any conflicting rule above) ===\n{context['STACK_RULES']}")
 
     return "\n\n".join(parts)
 
 
+def _developer_repair_hint() -> str:
+    """Developer retry gorevi: yalnizca hatada adi gecen dosyalar duzeltilir."""
+    return (
+        "REPAIR TASK: Fix ONLY the files named in QA TEST FEEDBACK, PHYSICAL TEST ERROR or SYSTEM FEEDBACK. "
+        "Do not touch other working files. Never write or edit files under tests/ (QA owns them); "
+        "if a test is wrong, fix the application code or report it in a short note.\n\n"
+        "Rules:\n"
+        "1. In @dataclass models, required fields (no default) come first; fields with defaults come last.\n"
+        "2. Keep the contract: do not delete fields/methods other modules rely on.\n"
+        "3. Use the real module paths from the codebase map; never invent directory names.\n"
+        "4. One shared db/app object per the architecture contract; model files import it, never re-create it.\n"
+        "5. Do not add re-exports to __init__.py; import only names that exist in the contract/codebase map.\n"
+        "6. Existing file: send ONLY the functions/classes you change (each complete, plus any new import lines) "
+        "under the file's header line `# FILE: app.py` (use the language's line comment, e.g. `// FILE:` for JS/TS); "
+        "the harness merges them by name and keeps everything else.\n"
+        "7. If SYSTEM FEEDBACK ON YOUR LAST OUTPUT lists a file, output the COMPLETE file under its header.\n"
+        "8. The USER REQUEST is the source of truth for names, signatures, endpoints and fields.\n"
+        "Only code blocks, no conversational filler.\n"
+        "OUTPUT LANGUAGE: Turkish for any short notes."
+    )
+
+
 def _context_label(key: str) -> str:
     labels = {
-        "project_brief"      : "PROJECT BRIEF",
+        "project_brief"      : "USER REQUEST (SOURCE OF TRUTH: if the PRD/architecture below contradicts it, follow this)",
         "prd"                : "PRODUCT REQUIREMENTS DOCUMENT (PRD)",
         "architecture"       : "ARCHITECTURAL DESIGN",
         "code_files"         : "CURRENT CODE SUMMARY",
@@ -247,6 +358,7 @@ def _context_label(key: str) -> str:
         "OPTIMIZER_FEEDBACK" : "OPTIMIZER FEEDBACK",
         "last_test_error"    : "PHYSICAL TEST ERROR",
         "MISSING_FILES"      : "MISSING ARCHITECTURAL FILES NOT YET CREATED",
+        "WRITE_FEEDBACK"     : "SYSTEM FEEDBACK ON YOUR LAST OUTPUT",
     }
     return labels.get(key, key.upper())
 
@@ -254,25 +366,23 @@ def _context_label(key: str) -> str:
 def _task_hint(agent: AgentDefinition) -> str:
     hints = {
         "product_manager"     : "Prepare a complete and comprehensive PRD based on the project brief above. Request web/doc research if needed. Present your output to the user in fluent Turkish.",
-        "software_architect"  : "Read the PRD and prepare a modular Architectural Design Document. Present your document and explanations to the user in fluent Turkish.",
+        "software_architect"  : "Read the USER REQUEST (and the PRD if present) and prepare a modular Architectural Design Document. Present your document and explanations to the user in fluent Turkish.",
         "developer"           : (
-            "Write ALL files completely according to the architectural design and existing codebase.\n\n"
-            "🔴 CRITICAL RULE — ADD A FILEPATH COMMENT ON THE FIRST LINE OF EVERY CODE BLOCK:\n"
-            "  Python/Shell : # filepath: folder/file.py\n"
-            "  JS/TS/Go/Rust: // filepath: folder/file.js\n"
-            "  HTML         : <!-- filepath: file.html -->\n"
-            "  CSS/SCSS     : /* filepath: styles.css */\n"
-            "  JSON/YAML    : // filepath: manifest.json\n"
-            "  Markdown     : <!-- filepath: README.md -->\n"
-            "This comment MUST be INSIDE the code block, on the FIRST line. "
-            "NOT outside as a heading or markdown text, but INSIDE THE BLOCK.\n"
-            "WITHOUT this comment, the file CANNOT BE SAVED and will be treated as missing!\n\n"
-            "Modifying an existing file: write only the changed part instead of the whole file:\n"
-            "<<<<<<< SEARCH\n(old code)\n=======\n(new code)\n>>>>>>> REPLACE\n\n"
-            "New file: generate full content. Leaving TODOs or pass statements is STRICTLY PROHIBITED.\n"
-            "OUTPUT LANGUAGE: Communicate user-facing notes in fluent Turkish."
+            "Write the application code described in the architecture. Never write files under tests/ (QA owns them).\n\n"
+            "Every code block must start with a file header on its FIRST line, inside the block "
+            "(the language's line comment, e.g. `// FILE:` for JS/TS). Example:\n"
+            "```python\n# FILE: app.py\n...\n```\n"
+            "Without the header the file cannot be saved.\n\n"
+            "Existing file: send ONLY the functions/classes you change (each complete, plus any new import "
+            "lines) under its file header; the harness merges them by name and keeps the rest.\n"
+            "New file: write the complete file. No TODOs or bare pass statements.\n"
+            "OUTPUT LANGUAGE: Turkish for user-facing notes."
         ),
-        "qa_tester"           : "Inspect the generated code, write a Test Report and pytest/unit tests. Present reports and notes to the user in fluent Turkish.",
+        "qa_tester"           : (
+            "Inspect the generated code and write pytest tests. Write ONLY files under tests/ (including tests/conftest.py), "
+            "each with a `# FILE: tests/test_x.py` header, plus a short '## Bulgular' findings list. "
+            "Pass/fail is decided by pytest, not by your text. OUTPUT LANGUAGE: Turkish for findings."
+        ),
         "reviewer"            : (
             "Fix the issues mentioned in the QA report. Perform surgical fixes on existing files using "
             "<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE blocks instead of rewriting entire files. "

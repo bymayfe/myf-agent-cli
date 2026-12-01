@@ -18,6 +18,7 @@ pytest>=8.3.0
 
 # Gelismis terminal UI
 prompt_toolkit>=3.0.0
+rich>=15.0.0,<16
 
 # Dis dunya ve web arastirma motoru (Panniantong/Agent-Reach hibrit sistemi)
 # Panniantong/Agent-Reach: kanal probe'ları + V2EX/RSS/Web kanalları

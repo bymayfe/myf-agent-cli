@@ -20,7 +20,8 @@ from config import (
     MICRO_FIX_MAX_TRIES,
 )
 from llm_client import call_llm
-from brain import write_output_file
+from brain import write_output_file, is_test_path, unchanged_writes, salvage_truncated_python, get_output_dir
+from run_budget import run_budget
 from codebase_graph import build_repomap
 from code_parser import extract_code_blocks
 from log_store import log_store
@@ -70,17 +71,147 @@ def compute_error_signature(error_log: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def _save_code_blocks(blocks: list[dict], agent_name: str = "fix_engine") -> list[str]:
-    """Kod bloklarını aktif proje klasörü altına kaydeder."""
+def _save_code_blocks(
+    blocks: list[dict],
+    agent_name: str = "fix_engine",
+    agent_role: Optional[str] = None,
+    allow_paths=None,
+) -> list[str]:
+    """Kod bloklarını aktif proje klasörü altına kaydeder (agent_role verilirse rol kısıtı uygulanır)."""
     written = []
     for block in blocks:
         fname = block.get("filename")
         content = block.get("content", "")
+        if fname and content.strip() and block.get("truncated") and fname.endswith(".py"):
+            # Yanıt yarıda kesildi (çit kapanmadı): kesik dosya tam dosya sayılıp tanımları silmesin
+            _p = Path(get_output_dir()) / fname
+            _orig = _p.read_text(encoding="utf-8", errors="ignore") if _p.is_file() else None
+            content = salvage_truncated_python(_orig, content)
+            print(f"  ✂️  Kesik yanıt kurtarıldı: {fname} (yarım tanım atıldı, eksikler mevcut dosyadan geri eklendi)")
         if fname and content.strip():
-            ok = write_output_file(fname, content, agent_name=agent_name)
-            if ok:
+            _n_unch = len(unchanged_writes)
+            ok = write_output_file(fname, content, agent_name=agent_name,
+                                   agent_role=agent_role, allow_paths=allow_paths)
+            # İçerik değişmediyse (no-op) "yazıldı" sayılmaz
+            if ok and len(unchanged_writes) == _n_unch:
                 written.append(fname)
     return written
+
+
+_FALLBACK_SKIP_DIRS = {".venv", "venv", "node_modules", "__pycache__", ".git", ".myfcli"}
+
+
+def _resolve_unique_file(output_dir: str, file_path: str) -> Optional[Path]:
+    """
+    file_path diskte yoksa basename ile arar; SADECE tam olarak 1 eşleşme varsa döner.
+    0 veya >1 eşleşmede (örn. birden fazla __init__.py / models.py) None döner —
+    yanlış dosyayı yamalamaktansa net şekilde başarısız olunur.
+    """
+    root = Path(output_dir)
+    matches = [
+        m for m in root.rglob(Path(file_path).name)
+        if m.is_file() and not (set(m.relative_to(root).parts[:-1]) & _FALLBACK_SKIP_DIRS)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    logger.error(
+        "[MICRO-FIX] '%s' diskte bulunamadı; basename eşleşmesi %d sonuç verdi (tek eşleşme gerekir): %s",
+        file_path, len(matches), [str(m.relative_to(root)) for m in matches[:5]],
+    )
+    return None
+
+
+_FRAME_RE = re.compile(
+    r'File "([^"]+)", line \d+'
+    r'|(?<![\w/.\\-])((?:[\w.\-]+/)*[\w.\-]+\.(?:py|ts|tsx|js|jsx)):\d+'
+)
+_NON_PROJECT_PARTS = {".venv", "venv", "site-packages", "node_modules", "__pycache__", ".git"}
+
+
+def traceback_files(error_log: str, output_dir: str) -> list[str]:
+    """Hata metnindeki PROJE İÇİ mevcut dosya yolları (traceback sırasıyla; sonuncu en içteki çerçeve)."""
+    root = Path(output_dir).resolve()
+    found: list[str] = []
+    for m in _FRAME_RE.finditer(error_log or ""):
+        raw = m.group(1) or m.group(2)
+        try:
+            pth = Path(raw)
+            rel = pth.resolve().relative_to(root) if pth.is_absolute() else Path(raw)
+        except (ValueError, OSError):
+            continue
+        if set(rel.parts) & _NON_PROJECT_PARTS:
+            continue
+        try:
+            if not (root / rel).is_file():
+                continue
+        except OSError:
+            continue
+        posix = rel.as_posix()
+        if posix not in found:
+            found.append(posix)
+    return found
+
+
+def fixable_test_files(error_log: str, output_dir: str) -> set:
+    """
+    DAR istisna: fix_engine test dosyasına yalnızca hata import/sentaks hatasıysa VE en içteki
+    proje çerçevesi o test dosyasındaysa dokunabilir. Aksi halde boş küme.
+    """
+    log = error_log or ""
+    # Statik kontrol: bulguların HEPSİ test dosyasındaysa o test dosyaları
+    if "[STATIC-IMPORT-CHECK]" in log:
+        files = re.findall(r"^- \[[a-z_]+\] ([^:\s]+):\d+", log, re.M)
+        return set(files) if files and all(is_test_path(f) for f in files) else set()
+    # "fixture 'client' not found" her zaman test tarafının eksiği (fixture conftest'te tanımlanır)
+    if re.search(r"fixture '[^']+' not found", log):
+        out = set()
+        root = Path(output_dir)
+        for f in re.findall(r"^\s*file (\S+?\.py), line \d+", log, re.M):
+            try:
+                rel = Path(f).resolve().relative_to(root.resolve()).as_posix()
+            except (ValueError, OSError):
+                rel = f.replace("\\", "/")
+            if is_test_path(rel):
+                out.add(rel)
+        if out:
+            conf = sorted({str(Path(r).parent / "conftest.py").replace("\\", "/") for r in out})
+            out.update(c for c in conf if (root / c).exists() or c == "tests/conftest.py")
+        return out
+    if not re.search(r"SyntaxError|IndentationError|ImportError|ModuleNotFoundError", log):
+        return set()
+    frames = traceback_files(log, output_dir)
+    if frames and is_test_path(frames[-1]):
+        return {frames[-1]}
+    return set()
+
+
+def _stack_flags(output_dir: str, extra_text: str = "") -> dict:
+    """Projenin Flask / SQLAlchemy kullanıp kullanmadığı (bağımlılık dosyaları + .py başlıkları + ek metin)."""
+    blob = (extra_text or "").lower()
+    root = Path(output_dir)
+    for name in ("requirements.txt", "pyproject.toml", "setup.py", "Pipfile"):
+        try:
+            blob += "\n" + (root / name).read_text(encoding="utf-8", errors="ignore")[:5000].lower()
+        except OSError:
+            pass
+    try:
+        n = 0
+        for f in root.rglob("*.py"):
+            if set(f.relative_to(root).parts[:-1]) & _FALLBACK_SKIP_DIRS:
+                continue
+            try:
+                blob += "\n" + f.read_text(encoding="utf-8", errors="ignore")[:3000].lower()
+            except OSError:
+                continue
+            n += 1
+            if n >= 60:
+                break
+    except OSError:
+        pass
+    return {
+        "flask": bool(re.search(r"\bflask\b", blob)),
+        "sqlalchemy": bool(re.search(r"\bsqlalchemy\b", blob)),
+    }
 
 
 class MicroFixEngine:
@@ -97,20 +228,22 @@ class MicroFixEngine:
         run_id: str,
         step_id: str,
         laya_diagnosis: Optional[dict] = None,
+        allow_test_paths=None,
     ) -> bool:
         full_path = Path(output_dir) / file_path if file_path else None
         if full_path and not full_path.exists() and file_path:
-            matches = list(Path(output_dir).rglob(Path(file_path).name))
-            if matches:
-                full_path = matches[0]
-                file_path = str(full_path.relative_to(output_dir)).replace("\\", "/")
+            resolved = _resolve_unique_file(output_dir, file_path)
+            if resolved is None:
+                return False
+            full_path = resolved
+            file_path = str(full_path.relative_to(output_dir)).replace("\\", "/")
 
         file_content = ""
         if full_path and full_path.exists():
             try:
                 file_content = full_path.read_text(encoding="utf-8", errors="ignore")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("[MICRO-FIX] Dosya okunamadı (%s): %s", full_path, exc)
 
         diag_hint = ""
         if laya_diagnosis:
@@ -118,28 +251,48 @@ class MicroFixEngine:
             act = laya_diagnosis.get("suggested_action", "")
             diag_hint = f"## FAST DIAGNOSTIC (LAYA Karar Motoru)\n- Category: {cat}\n- Suggested Action: {act}\n\n"
 
+        # Flask/SQLAlchemy kuralları yalnızca proje gerçekten bu yığını kullanıyorsa eklenir
+        stack = _stack_flags(output_dir, error_log)
+        rules = [
+            "CONTRACT PRESERVATION: Never delete, empty, or hollow out existing working classes/methods. Preserve existing functionality and append or integrate missing symbols.",
+            "TECH STACK DISCIPLINE: Adhere strictly to the existing libraries and tech stack. Never import unrequested external frameworks or ORMs when standard libraries are used.",
+            "NO PLACEHOLDERS: Never write empty `pass` implementations, TODO comments, or functions containing only comments. Every function must have real executable statements to prevent IndentationError.",
+        ]
+        if stack["sqlalchemy"]:
+            rules.append(
+                "SQLALCHEMY SINGLETON RULE: NEVER create a new `db = SQLAlchemy()` inside model files. "
+                "There must be exactly ONE shared `db = SQLAlchemy()` in the project (typically `app/db.py` or `app/__init__.py`); "
+                "model files must IMPORT it (`from app.db import db`)."
+            )
+        if stack["flask"] and stack["sqlalchemy"]:
+            rules.append(
+                "FLASK APP CONTEXT: SQLAlchemy operations (`db.session`, `db.create_all()`) require an active Flask application context. "
+                "If fixing test files, ensure they call `create_app()` and push an app_context before any db operation."
+            )
+        if stack["flask"]:
+            rules.append(
+                "FLASK BLUEPRINT CONTRACT: In Flask route modules use a Blueprint (`api_bp = Blueprint('api', __name__)`); "
+                "NEVER do `app = Flask(__name__)` inside route files."
+            )
+            rules.append(
+                "NO EXTERNAL HTTP REQUESTS IN TESTS: use the Flask test client (`client.get(...)`), never `requests.get('http://localhost:5000')`."
+            )
+        rules_txt = "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1))
         system_prompt = (
             "You are an expert code repair specialist.\n"
             "You will be given an error log and the problematic file.\n"
             "Fix the error SURGICALLY with minimal changes.\n"
-            "Do NOT rewrite the whole file! Provide only the modified section in SEARCH/REPLACE format:\n"
+            "The file already exists, so do NOT rewrite it: send ONLY the function(s)/class(es) you change, each "
+            "complete, plus any new import lines; the harness merges them by name and keeps the rest of the file "
+            "(SEARCH/REPLACE blocks are also accepted; send the complete file only if the error log asks for it):\n"
             "```python\n# FILE: " + (file_path or "file.py") + "\n"
-            "<<<<<<< SEARCH\n(erroneous old code)\n=======\n(fixed new code)\n>>>>>>> REPLACE\n```\n"
-            "🚨 REPAIR RULES:\n"
-            "1. CONTRACT PRESERVATION: Never delete, empty, or hollow out existing working classes/methods. Preserve existing functionality and append or integrate missing symbols.\n"
-            "2. TECH STACK DISCIPLINE: Adhere strictly to the existing libraries and tech stack. Never import unrequested external frameworks or ORMs when standard libraries are used.\n"
-            "3. NO PLACEHOLDERS: Never write empty `pass` implementations, TODO comments, or functions containing only comments. Every function must have real executable statements to prevent IndentationError.\n"
-            "4. 🔴 SQLALCHEMY SINGLETON RULE: NEVER create a new `db = SQLAlchemy()` inside model files (user.py, task.py, etc.)! "
-            "There must be exactly ONE shared `db = SQLAlchemy()` in the project (typically in `app/db.py` or `app/__init__.py`). "
-            "Model files must IMPORT db: `from app.db import db` or `from ..db import db`. "
-            "Creating a new SQLAlchemy() instance in a model breaks the shared metadata registry and causes `Table already defined` or mapping errors.\n"
-            "5. 🔴 FLASK APP CONTEXT: SQLAlchemy operations (`db.session`, `db.create_all()`) require an active Flask application context. "
-            "If fixing test files, always ensure they call `create_app()` and push an app_context before any db operation.\n"
-            "6. 🔴 FLASK BLUEPRINT CONTRACT: In Flask route modules (app/api.py, app/routes.py), ALWAYS use Blueprint (`from flask import Blueprint; api_bp = Blueprint('api', __name__)`). NEVER do `app = Flask(__name__)` inside route files — passing a Flask instance to register_blueprint() causes `AttributeError: 'Flask' object has no attribute 'register'`.\n"
-            "7. 🔴 NO EXTERNAL HTTP REQUESTS IN TESTS: NEVER use `requests.get/post('http://localhost:5000')` in test files. Always use Flask test client (`client.get(...)`, `client.post(...)`).\n"
+            "def the_function_you_fixed(...):\n    ...fixed body...\n```\n"
+            "REPAIR RULES:\n" + rules_txt + "\n"
+            "Write application code only; test files are not yours to edit unless the error is an import/syntax error inside that test file.\n"
             "OUTPUT LANGUAGE: If you include explanations, write them in fluent Turkish."
         )
 
+        _FILE_LIMIT = 8000
 
         for attempt in range(1, max_tries + 1):
             micro_step_id = log_store.start_step(
@@ -152,16 +305,23 @@ class MicroFixEngine:
                 prompt_chars=len(error_log) + len(file_content),
             )
 
+            trunc_note = ""
+            if len(file_content) > _FILE_LIMIT:
+                trunc_note = (
+                    f"(NOTE: file truncated, showing the first {_FILE_LIMIT} of {len(file_content)} characters. "
+                    "SEARCH blocks must match text inside the shown part.)\n"
+                )
             user_prompt = (
                 f"## ERROR LOG\n{error_log}\n\n"
                 f"{diag_hint}"
-                f"## PROBLEMATIC FILE: {file_path}\n```python\n# FILE: {file_path}\n"
-                f"{file_content[:8000]}\n```\n\n"
-                "Surgically fix the error in this file using the SEARCH/REPLACE format."
+                f"## PROBLEMATIC FILE: {file_path}\n{trunc_note}```python\n# FILE: {file_path}\n"
+                f"{file_content[:_FILE_LIMIT]}\n```\n\n"
+                "Surgically fix the error: send only the changed function(s)/class(es) of this file."
             )
 
             t0 = time.monotonic()
             try:
+                run_budget.charge()
                 raw = call_llm(
                     agent_name="micro_fix",
                     system_prompt=system_prompt,
@@ -172,7 +332,8 @@ class MicroFixEngine:
                 elapsed = time.monotonic() - t0
 
                 blocks = extract_code_blocks(raw)
-                written = _save_code_blocks(blocks, agent_name="micro_fix")
+                written = _save_code_blocks(blocks, agent_name="micro_fix", agent_role="micro_fix",
+                                            allow_paths=allow_test_paths)
 
                 log_store.finish_step(
                     step_id=micro_step_id,
@@ -244,38 +405,59 @@ class EscalationEngine:
         context: dict,
         run_id: str,
         step_id: str,
+        full_file: bool = False,
+        allow_test_paths=None,
     ) -> tuple[str, list[str]]:
         repomap = build_repomap(output_dir)
+        stack = _stack_flags(output_dir, (context or {}).get("project_brief", "") + "\n" + error_log)
 
+        if full_file:
+            edit_rule = ("Edit mode: provide the COMPLETE, WORKING file under # FILE: path/to/file.py. "
+                         "Do NOT use SEARCH/REPLACE in this attempt.")
+        else:
+            edit_rule = ("Edit mode: " + 'For an EXISTING file send ONLY the functions/classes you change (each complete, plus any new import lines) under its # FILE: header; the harness merges them by name and keeps every other function untouched. Do not re-send unchanged code. (SEARCH/REPLACE blocks are also accepted.)' + " Give the complete file only for a NEW file "
+                         "or when the error text explicitly asks for the full file.")
+        rules = [
+            "Strictly adhere to the existing project file tree and package structure.",
+            "NEVER invent a different directory hierarchy (e.g. inventing 'src/' or placing files at root when packages exist).",
+            edit_rule,
+            "Every file block MUST begin with # FILE: (or // FILE:, <!-- FILE:, etc.).",
+            "CONTRACT PRESERVATION: When adding missing classes, models, or functions to an existing file, NEVER delete or overwrite existing classes/methods. Retain all existing code and integrate the missing symbols.",
+            "TECH STACK DISCIPLINE: Respect the project's chosen technologies. NEVER introduce unrequested third-party libraries or ORMs when the project uses the standard library.",
+            "COMPLETE IMPLEMENTATION: Every function or method MUST contain real executable statements. NEVER leave a body empty or containing only comments (IndentationError); no empty stub classes (`pass`) or TODO placeholders.",
+            "NO BINARY OR DB FILES: Never output .db/.sqlite files. Create tables in code via `CREATE TABLE IF NOT EXISTS`.",
+            "SQLITE TESTING: Do NOT use `:memory:` across independent connections; use a temporary file or share a single connection.",
+            "EXISTING MODULE REUSE: NEVER define entity models inside service files when a models module already exists. Import from where the model ACTUALLY lives per the Codebase Graph (single file or package submodule).",
+            "DIRECTORY PLURALITY: NEVER invent plural/singular variants of existing directories (repositories/ vs repository/). Check the Codebase Graph.",
+            "DATACLASS FIELD ORDERING: in `@dataclass` classes, non-default fields MUST come before fields with defaults.",
+            "ROLE SCOPE: Fix application code. Do not edit test files unless the error is an import/syntax error inside that test file.",
+        ]
+        if stack["sqlalchemy"]:
+            rules.append(
+                "SQLALCHEMY SINGLETON RULE: NEVER create `db = SQLAlchemy()` inside model files. Keep exactly ONE shared instance "
+                "(typically `app/db.py` or `app/__init__.py`) and import it in models. Duplicating it causes 'Table already defined' errors."
+            )
+            rules.append(
+                "TRACEBACK LOCALIZATION: when the traceback passes through flask_sqlalchemy or sqlalchemy/orm, the root cause is usually "
+                "the last user-code frame before the library call (your model definition)."
+            )
+        if stack["flask"] and stack["sqlalchemy"]:
+            rules.append(
+                "FLASK APP CONTEXT IN TESTS: db.session / db.create_all need a pushed app context: create_app(...) then app.app_context() in setUp/fixture."
+            )
+        if stack["flask"]:
+            rules.append(
+                "FLASK BLUEPRINT CONTRACT: route modules define a Blueprint and are registered with app.register_blueprint(bp). "
+                "NEVER create `app = Flask(__name__)` inside route modules."
+            )
+            rules.append(
+                "NO EXTERNAL HTTP REQUESTS IN TESTS: use Flask's test client, never requests.get('http://localhost:5000')."
+            )
+        rules_txt = "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1))
         system_prompt = (
             "You are a senior software architect and debugging specialist.\n"
             "You will be provided with an error log or code defect.\n\n"
-            "🚨 STRICT RULES:\n"
-            "1. Strictly adhere to the existing project file tree and package structure.\n"
-            "2. NEVER invent a different directory hierarchy (e.g. inventing 'src/' or placing files at root when packages exist).\n"
-            "3. When fixing a file, provide the COMPLETE, WORKING file implementation under # FILE: path/to/file.py (or surgical SEARCH/REPLACE if the change is a single line). Writing the entire clean file is preferred to guarantee correct syntax, complete classes, and defect-free imports.\n"
-            "4. Every file block MUST begin with # FILE: (or // FILE:, <!-- FILE:, etc.).\n"
-            "5. CONTRACT PRESERVATION: When adding missing classes, models, or functions to an existing file, NEVER delete or overwrite existing classes/methods. Always retain all previously existing code and integrate the missing symbols.\n"
-            "6. TECH STACK DISCIPLINE: Strictly respect the project's chosen technologies. NEVER introduce unrequested third-party libraries or external ORMs when the project uses standard library or built-in modules.\n"
-            "7. COMPLETE IMPLEMENTATION: Every defined function or method MUST contain real executable statements and logic. NEVER leave a function body empty or containing ONLY comments (e.g. 'def delete_note(self, id): # comment' without statements), because in Python comments do not create an indented block and will instantly crash with fatal 'IndentationError: expected an indented block'! Never introduce empty stub classes (`pass`) or TODO placeholders. Implement complete, functioning code.\n"
-            "8. NO BINARY OR DB FILES: Never output binary or database files (.db, .sqlite). Always create tables purely in code via `CREATE TABLE IF NOT EXISTS`.\n"
-            "9. SQLITE CONCURRENCY / TESTING: When testing SQLite, do NOT use `:memory:` across independent connections because `:memory:` databases are connection-isolated and ephemeral; use a temporary file or share a single connection.\n"
-            "10. EXISTING MODULE REUSE: NEVER define entity models (e.g. `class Habit`) directly inside service files when a models module already exists. Always import from wherever that model ACTUALLY lives on disk per the Codebase Graph below — this may be a single file (`from app.models import Habit`) or a package submodule (`from models.habit import Habit`); NEVER assume it is a package if the Codebase Graph shows it is a plain file, and vice versa.\n"
-            "11. DIRECTORY PLURALITY RESPECT: NEVER invent plural or singular variants of existing directories (e.g. do not create `repositories/` if `repository/` exists, or `service/` if `services/` exists). Check the Codebase Graph.\n"
-            "12. DATACLASS FIELD ORDERING: In `@dataclass` classes, non-default arguments (`name: str`, `description: str`) MUST ALWAYS COME BEFORE default arguments (`id: Optional[int] = None`, `completed: bool = False`). NEVER put `id: int = None` before required fields!\n"
-            "13-15. 🔴 STACK-CONDITIONAL RULES (Flask/SQLAlchemy): Rules 13-15 below apply ONLY IF the PROJECT BRIEF or the Codebase Graph shows the project actually uses Flask and/or SQLAlchemy. If the project brief says standard-library-only (sqlite3, dataclasses, argparse, etc.) or names a different stack, IGNORE rules 13-15 entirely and NEVER introduce Flask, `create_app()`, Blueprints, SQLAlchemy, or any ORM as part of your fix — introducing them when they were not asked for and not already present IS ITSELF the defect (see rule 6, TECH STACK DISCIPLINE).\n"
-            "13. 🔴 SQLALCHEMY SINGLETON RULE (Flask-SQLAlchemy projects only): NEVER create `db = SQLAlchemy()` inside individual model files (user.py, task.py, project.py, etc.)! "
-            "There must be exactly ONE shared SQLAlchemy instance in the project, typically in `app/db.py` or `app/__init__.py`. "
-            "All model files MUST import the shared db: `from app.db import db` or `from ..db import db`. "
-            "Duplicating SQLAlchemy() breaks the shared metadata registry → 'Table already defined' / mapper configuration errors.\n"
-            "14. 🔴 FLASK APP CONTEXT IN TESTS (Flask-SQLAlchemy projects only): Flask-SQLAlchemy operations (db.session, db.create_all, db.drop_all) require an active Flask app context. "
-            "Test files using Flask+SQLAlchemy MUST: (1) import create_app, (2) call self.app = create_app({'SQLALCHEMY_DATABASE_URI': 'sqlite:///:memory:'}), "
-            "(3) push self.app.app_context() in setUp, (4) pop it in tearDown. NEVER call db.session without a pushed app context.\n"
-            "15. 🔴 ERROR TRACEBACK LOCALIZATION (Flask/SQLAlchemy projects only): When a traceback shows flask_sqlalchemy/model.py or sqlalchemy/orm/ in the middle of the stack, "
-            "the root cause is almost never in those library files — it is in the CALLER (your model class definition). "
-            "Look at the last user-code frame before the library call. For non-Flask/SQLAlchemy projects, disregard this rule and look for the last user-code frame before whatever library actually appears in the traceback.\n"
-            "16. 🔴 FLASK BLUEPRINT CONTRACT (Flask projects only): Route modules (`app/api.py`, `app/routes.py`, etc.) MUST define a Blueprint: `from flask import Blueprint; api_bp = Blueprint('api', __name__)` and register with `app.register_blueprint(api_bp)`. NEVER create `app = Flask(__name__)` inside route modules — passing a Flask instance to `register_blueprint()` raises `AttributeError: 'Flask' object has no attribute 'register'`.\n"
-            "17. 🔴 NO EXTERNAL HTTP REQUESTS IN TESTS: Tests MUST NOT use `requests.get/post('http://localhost:5000')` because pytest runs in-process without a live web server. ALWAYS use Flask's test client (`client.get('/api/...')`, `client.post('/api/...', json={...})`).\n"
+            "STRICT RULES:\n" + rules_txt + "\n"
             "OUTPUT LANGUAGE: Always provide explanations and summaries to the user in fluent Turkish."
         )
 
@@ -285,16 +467,16 @@ class EscalationEngine:
         failed_attempts_block = ""
         if failed_attempts:
             attempts_summary = "\n".join([
-                f"  • Deneme {i + 1}: [{a.get('strategy', '?')}] → BAŞARISIZ: {str(a.get('error', ''))[:250]}"
+                f"  - Deneme {i + 1}: [{a.get('strategy', '?')}] -> BASARISIZ: {str(a.get('error', ''))[:250]}"
                 for i, a in enumerate(failed_attempts[-5:])
             ])
             failed_attempts_block = (
-                f"\n\n⚠️ ÖNCEKİ BAŞARISIZ ONARIM DENEMELERİ ({len(failed_attempts)} deneme) — BUNLARI TEKRAR YAPMA:\n"
+                f"\n\nPREVIOUS FAILED REPAIR ATTEMPTS ({len(failed_attempts)}) - DO NOT REPEAT THEM:\n"
                 f"{attempts_summary}"
             )
 
         uncertainty_note = (
-            "\n\n⚠️ NOTE: The automated error classifier had LOW CONFIDENCE on this error's category. "
+            "\n\nNOTE: The automated error classifier had LOW CONFIDENCE on this error's category. "
             "Do not anchor on any single guessed category — read the raw error log and codebase graph "
             "yourself and diagnose the actual root cause from first principles."
             if context.get("laya_uncertain") else ""
@@ -306,7 +488,9 @@ class EscalationEngine:
             f"## PROJECT BRIEF\n{context.get('project_brief', '')[:500]}"
             f"{failed_attempts_block}"
             f"{uncertainty_note}\n\n"
-            "Resolve this issue at its root cause. Apply changes using SEARCH/REPLACE blocks or complete files if creating new files."
+            "Resolve this issue at its root cause. "
+            + ("Output COMPLETE files." if full_file
+               else "For existing files send only the changed functions/classes (merged by name) or SEARCH/REPLACE; complete files only for new files.")
         )
 
         esc_step_id = log_store.start_step(
@@ -322,6 +506,7 @@ class EscalationEngine:
 
         t0 = time.monotonic()
         try:
+            run_budget.charge()
             raw = call_llm(
                 agent_name="fix_engine",
                 system_prompt=system_prompt,
@@ -332,7 +517,8 @@ class EscalationEngine:
             elapsed = time.monotonic() - t0
 
             blocks = extract_code_blocks(raw)
-            written = _save_code_blocks(blocks, agent_name="fix_engine")
+            written = _save_code_blocks(blocks, agent_name="fix_engine", agent_role="fix_engine",
+                                        allow_paths=allow_test_paths)
 
             log_store.finish_step(
                 step_id=esc_step_id,
@@ -375,6 +561,15 @@ class MicroFix:
         self._model = model
         self.max_tries = max_tries
 
+    def _effective_tries(self) -> int:
+        """Onarım başına micro-fix denemesi: ayar (varsayılan 2) ile üst sınırlı; ardından TEK escalation."""
+        try:
+            from settings import settings
+            cap = int(getattr(settings, "micro_fix_tries_per_repair", 2))
+        except Exception:
+            cap = 2
+        return max(1, min(self.max_tries, cap))
+
     @property
     def model(self) -> str:
         return self._model or self.parent.model
@@ -387,6 +582,7 @@ class MicroFix:
         run_id: str,
         step_id: str,
         laya_diagnosis: Optional[dict] = None,
+        allow_test_paths=None,
     ) -> bool:
         model_name = self.model.split("/")[-1]
         print(f"\n  ⚡ [FIX::Micro] Hata onarımı ({file_path}) -> Model: {model_name}")
@@ -395,10 +591,11 @@ class MicroFix:
             file_path=file_path,
             output_dir=output_dir,
             model=self.model,
-            max_tries=self.max_tries,
+            max_tries=self._effective_tries(),
             run_id=run_id,
             step_id=step_id,
             laya_diagnosis=laya_diagnosis,
+            allow_test_paths=allow_test_paths,
         )
 
 
@@ -423,6 +620,7 @@ class Fix:
         self._error_counts: dict[str, int] = {}
         self._file_stages: dict[str, FixStage] = {}
         self._last_loop_broken = False
+        self._exhausted_sigs: set[str] = set()
 
     @property
     def is_loop_broken(self) -> bool:
@@ -434,6 +632,11 @@ class Fix:
             self._error_counts.clear()
             self._file_stages.clear()
             self._last_loop_broken = False
+            self._exhausted_sigs.clear()
+
+    def is_exhausted(self, error_log: str) -> bool:
+        """Bu hata imzası için döngü kırıcının son denemesi de başarısız oldu mu?"""
+        return compute_error_signature(error_log) in self._exhausted_sigs
 
     def get_stage_for(self, target_file: str, error_signature: str) -> FixStage:
         """
@@ -476,6 +679,42 @@ class Fix:
             if error_signature and error_signature in self._error_counts:
                 del self._error_counts[error_signature]
 
+    def last_resort_rewrite(
+        self,
+        error_log: str,
+        target_file: str,
+        output_dir: str,
+        context: dict,
+        run_id: str,
+        step_id: str,
+    ) -> list[str]:
+        """
+        İlerleme takibi strateji değişimi: hedef dosyayı güncel içeriği ve TAM hata ile
+        sıfırdan bütüncül yeniden yazdırır (yama yok). Yazılan dosyaları döner.
+        """
+        current = ""
+        if target_file:
+            try:
+                current = (Path(output_dir) / target_file).read_text(encoding="utf-8", errors="ignore")[:6000]
+            except OSError:
+                current = ""
+        log = (
+            "STRATEGY CHANGE: many repair turns made NO progress. Do NOT send SEARCH/REPLACE. "
+            f"Rewrite the COMPLETE file under '# FILE: {target_file}' from scratch, fixing the root cause.\n\n"
+            f"=== CURRENT CONTENT OF {target_file} ===\n{current}\n\n=== FULL ERROR ===\n{error_log}"
+        )
+        _, written = EscalationEngine.run(
+            error_log=log,
+            output_dir=output_dir,
+            model=self.model,
+            context=context,
+            run_id=run_id,
+            step_id=step_id,
+            full_file=True,
+            allow_test_paths=fixable_test_files(error_log, output_dir),
+        )
+        return written
+
     def repair(
         self,
         error_log: str,
@@ -486,6 +725,35 @@ class Fix:
         step_id: str,
     ) -> tuple[bool, list[str]]:
         sig = compute_error_signature(error_log)
+        try:
+            from error_hints import append_hints
+            error_log = append_hints(error_log)
+        except Exception:
+            pass
+
+        # ImportError / STATIC-IMPORT-CHECK: hedef = eksik ismi isteyen (importer) dosya;
+        # sağlayıcı dosya ve tanımlı isimleri onarım bağlamına eklenir.
+        try:
+            from import_checker import analyze_import_failure
+            info = analyze_import_failure(error_log, output_dir, target_file)
+            if info and info.get("importer"):
+                target_file = info["importer"]
+                extra = [info["note"]] if info.get("note") else []
+                prov = info.get("provider")
+                if prov and prov != target_file:
+                    try:
+                        pcode = (Path(output_dir) / prov).read_text(encoding="utf-8", errors="ignore")[:3000]
+                        extra.append(f"## PROVIDER FILE: {prov}\n```python\n# FILE: {prov}\n{pcode}\n```")
+                    except OSError:
+                        pass
+                if extra:
+                    error_log = error_log + "\n\n" + "\n\n".join(extra)
+        except Exception as exc:
+            logger.debug("[FIX] Import analizi atlandi: %s", exc)
+
+        # Dar istisna: yalnızca testin kendi import/sentaks hatasında test dosyasına dokunulabilir
+        allow_tests = fixable_test_files(error_log, output_dir)
+
         stage = self.get_stage_for(target_file, sig)
 
         with self._lock:
@@ -513,11 +781,12 @@ class Fix:
 
                 if conf < LAYA_CONFIDENCE_THRESHOLD:
                     laya_low_confidence = True
-                    logger.warning(
-                        "[FIX::Laya] Güven eşiğinin altında (%.2f < %.2f) — kategoriye özel dar strateji yerine full_file'a düşülüyor.",
-                        conf, LAYA_CONFIDENCE_THRESHOLD,
+                    # Bilgilendirici: istemcilerde uyarı satırı olarak görünmesin
+                    logger.info(
+                        "[FIX::Laya] Güven eşiğinin altında (%.2f < %.2f) — kategoriye özel dar strateji yerine full_file'a düşülüyor. "
+                        "Düşük güven (%%%d): teşhis kategorisine güvenilmeyecek, geniş bağlamlı yaklaşıma düşülüyor.",
+                        conf, LAYA_CONFIDENCE_THRESHOLD, int(conf * 100),
                     )
-                    print(f"  ⚠  [LAYA Karar Motoru] Düşük güven (%{int(conf*100)}) — teşhis kategorisine güvenilmeyecek, geniş bağlamlı yaklaşıma düşülüyor.")
                 elif hasattr(laya_engine, "determine_repair_strategy"):
                     strat_info = laya_engine.determine_repair_strategy(
                         error_log=error_log,
@@ -543,8 +812,41 @@ class Fix:
                 guard.checkpoint(step_name=f"before-loop-breaker: {target_file}", agent_role="fix_engine")
             except Exception as exc:
                 logger.warning("[FIX::LoopBreaker] Git checkpoint alınamadı: %s", exc)
+            if sig in self._exhausted_sigs:
+                # Son deneme zaten yapıldı ve başarısız: LLM'i boşa çağırma, çağıran durdursun.
+                self._last_loop_broken = True
+                return False, []
+
+            # Son girişim: önceki stratejilerden (micro-fix / yama) farklı olarak dosyayı
+            # sıfırdan bütüncül yeniden yazdır (EscalationEngine, başarısız deneme geçmişiyle).
+            print(f"  🔁 [FIX::LoopBreaker] Son girişim: {target_file} için bütüncül yeniden yazım deneniyor.")
+            last_resort_log = (
+                "LAST RESORT: All previous repair attempts for this exact error FAILED (see failed attempts below). "
+                "Do NOT repeat them. Rewrite the COMPLETE failing file from scratch under # FILE: path, "
+                f"re-deriving the logic from the error and the repo map. Target file: {target_file}\n\n{error_log}"
+            )
+            _, written = EscalationEngine.run(
+                error_log=last_resort_log,
+                output_dir=output_dir,
+                model=self.model,
+                context=context,
+                run_id=run_id,
+                step_id=step_id,
+                full_file=True,
+                allow_test_paths=allow_tests,
+            )
+            if written:
+                test = run_code_verification_tests(output_dir)
+                if not test.get("error"):
+                    self.reset_on_success(target_file=target_file, error_signature=sig)
+                    self._last_loop_broken = False
+                    return True, written
+            else:
+                written = []
+            with self._lock:
+                self._exhausted_sigs.add(sig)
             self._last_loop_broken = True
-            return False, []
+            return False, written
         else:
             self._last_loop_broken = False
 
@@ -559,6 +861,7 @@ class Fix:
                 run_id=run_id,
                 step_id=step_id,
                 laya_diagnosis=laya_diagnosis,
+                allow_test_paths=allow_tests,
             )
             if ok:
                 # Başarılı onarım: stage cezasını ve hata sayacını sıfırla
@@ -573,7 +876,7 @@ class Fix:
 
         # 3. Aşama: DEEP_REFACTOR (Escalation)
         active_error_log = error_log
-        if (count >= 1 or repair_strategy == "full_file") and laya_engine and hasattr(laya_engine, "generate_loop_breaking_intervention"):
+        if laya_engine and hasattr(laya_engine, "generate_loop_breaking_intervention"):
             intervention = laya_engine.generate_loop_breaking_intervention(
                 error_log=error_log,
                 retry_count=count,
@@ -590,6 +893,7 @@ class Fix:
             context=context,
             run_id=run_id,
             step_id=step_id,
+            allow_test_paths=allow_tests,
         )
         if written:
             test = run_code_verification_tests(output_dir)

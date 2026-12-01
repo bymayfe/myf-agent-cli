@@ -27,6 +27,32 @@ logger = logging.getLogger(__name__)
 import threading
 
 
+# ── Engine hook noktasi ───────────────────────────────────────────────────
+# Run thread'i set_token_hook(fn) ile bir callback baglar: fn(text, token_type).
+# Bagli degilse hicbir sey degismez (CLI/test davranisi ayni). Hook Cancelled
+# firlatarak (event_bus.check_cancel) uretimi ortasinda kesebilir.
+_hook_tls = threading.local()
+
+
+def set_token_hook(fn) -> None:
+    """Bu thread icin LLM token hook'unu ayarla (None = kaldir)."""
+    _hook_tls.fn = fn
+
+
+def _emit_token(text: str, token_type: str = "content") -> None:
+    fn = getattr(_hook_tls, "fn", None)
+    if fn is not None and text:
+        fn(text, token_type)
+
+
+def _cancel_point() -> None:
+    try:
+        from event_bus import check_cancel
+        check_cancel()
+    except ImportError:
+        pass
+
+
 def is_local_endpoint(api_base: str = "", model: str = "") -> bool:
     """Belirtilen api_base veya model yerel (localhost / llama.cpp / ollama / lm_studio) mi?"""
     b = (api_base or "").lower()
@@ -144,6 +170,133 @@ def estimate_tokens(text: str) -> int:
     return math.ceil(len(text) / 3.2)
 
 
+def _ollama_configured_ctx() -> int:
+    """settings.ollama_num_ctx (varsayilan 16384)."""
+    try:
+        from settings import settings as _s
+        return int(_s.ollama_num_ctx)
+    except Exception:
+        return 16384
+
+
+def _explicit_model_ctx(clean_name: str) -> int:
+    """providers_config.json'da bu model icin ACIK tanimli context (yoksa 0)."""
+    try:
+        from config import load_providers
+        data = load_providers()
+        for p_data in data.get("providers", {}).values():
+            for m_key, ctx_val in p_data.get("model_context_windows", {}).items():
+                if m_key.lower() == clean_name:
+                    return int(ctx_val)
+    except Exception:
+        pass
+    return 0
+
+
+def think_enabled_for(role: Optional[str]) -> bool:
+    """Think yalnizca global think_mode acik VE rol settings.think_roles icindeyse acilir."""
+    try:
+        from settings import settings as _s
+        if not _s.think_mode:
+            return False
+        return _resolve_role(role) in set(_s.think_roles)
+    except Exception:
+        return False
+
+
+def _resolve_role(name: Optional[str]) -> str:
+    """call_llm'e gelen agent_name bazen rol tipi ('developer'), bazen ajan kimliği ('agent-003')
+    ya da görünen ad ('Yazilim Gelistirici') olur. think_roles eşleşmesi için rol tipine çevir."""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    try:
+        from agents import load_agents
+        for a in load_agents(enabled_only=False):
+            if name in (a.role_type, a.id, a.display_name):
+                return a.role_type
+    except Exception:
+        pass
+    return name
+
+
+def compute_max_output(ctx: int, prompt_tokens: int, max_output: Optional[int] = None) -> int:
+    """
+    num_predict / max_tokens hesabi: min(max_output_tokens, ctx - prompt - 256).
+    Hicbir zaman <= 0 donmez; prompt pencereye sigmiyorsa uyari loglanir ve 256 doner.
+    """
+    if max_output is None:
+        try:
+            from settings import settings as _s
+            max_output = int(_s.max_output_tokens)
+        except Exception:
+            max_output = 4096
+    avail = int(ctx) - int(prompt_tokens) - 256
+    if avail <= 0:
+        logger.warning(
+            "[CONTEXT] Prompt (%d tok) pencereyi (%d tok) dolduruyor; cikti icin yer yok, 256 tok minimum kullaniliyor.",
+            prompt_tokens, ctx,
+        )
+        return 256
+    return max(1, min(int(max_output), avail))
+
+
+# Backoff sinirlari: tek gecikme ve tek mantiksal cagri icin toplam bekleme
+MAX_BACKOFF_DELAY = 30.0
+MAX_TOTAL_BACKOFF = 300.0
+
+
+def next_backoff(delay: float, waited: float) -> tuple[float, float, bool]:
+    """
+    (bu sefer beklenecek sure, sonraki gecikme, devam edilsin mi) dondurur.
+    Gecikme MAX_BACKOFF_DELAY ile sinirli, toplam bekleme MAX_TOTAL_BACKOFF ile sinirli.
+    """
+    sleep_for = min(delay, MAX_BACKOFF_DELAY)
+    if waited + sleep_for > MAX_TOTAL_BACKOFF:
+        return 0.0, sleep_for, False
+    return sleep_for, min(sleep_for * 2, MAX_BACKOFF_DELAY), True
+
+
+class MissingProviderKey(ValueError):
+    """`saglayici:model` ile seçilen bulut sağlayıcının anahtarı tanımlı değil (tekrar denemek düzeltmez)."""
+
+
+def _routed_provider(model_name: str):
+    """`saglayici:model` biçimindeki model adını çözer. Sol taraf providers_config.json'da tanımlı bir sağlayıcı
+    adıysa (adında `/` yoksa) (sağlayıcı yapılandırması, model adı) döner; değilse None (Ollama'nın
+    `qwen3.5:9b` gibi etiketleri de None'a düşer)."""
+    if not model_name or ":" not in model_name:
+        return None
+    name, rest = model_name.split(":", 1)
+    if not name or "/" in name or not rest:
+        return None
+    try:
+        from config import load_providers, get_provider_config
+        if name not in load_providers().get("providers", {}):
+            return None
+        return get_provider_config(name), rest
+    except Exception:
+        return None
+
+
+def resolve_model_route(model_name: str) -> dict:
+    """Bir modelin hangi adrese/anahtarla ve LiteLLM'e hangi adla gönderileceğini döndürür.
+    `saglayici:model` -> o sağlayıcının api_base/api_key'i, ad `<model_prefix>/model`.
+    Önek yoksa bugünkü davranış: etkin sağlayıcı (LLM_PARAMS)."""
+    routed = _routed_provider(model_name)
+    if not routed:
+        return {"model": model_name, "api_base": LLM_PARAMS.get("api_base", ""),
+                "api_key": LLM_PARAMS.get("api_key", ""), "provider": LLM_PARAMS.get("provider", "")}
+    cfg, rest = routed
+    if cfg.get("requires_key") and not (cfg.get("api_key") or "").strip():
+        raise MissingProviderKey(f"'{cfg.get('name')}' sağlayıcısının API anahtarı yok: "
+                                 f"{cfg.get('api_key_env') or 'api_key'} ortam değişkenini ayarla (model: {model_name}).")
+    prefix = (cfg.get("model_prefix") or "").strip("/")
+    model = rest if not prefix or rest.startswith(prefix + "/") else f"{prefix}/{rest}"
+    return {"model": model, "api_base": cfg.get("api_base", ""), "api_key": cfg.get("api_key", "") or "",
+            "provider": cfg.get("name", "")}
+
+
 def get_model_context_window(model_name: str, default_ctx: int = 8192) -> int:
     """
     Model için tanımlı context window limitini döndürür.
@@ -156,7 +309,24 @@ def get_model_context_window(model_name: str, default_ctx: int = 8192) -> int:
     if not model_name:
         return default_ctx
 
+    routed = _routed_provider(model_name)
+    if routed:   # `saglayici:model`: önce o sağlayıcının kendi pencereleri
+        cfg, rest = routed
+        bare = rest.split("/")[-1].lower()
+        for m_key, ctx_val in (cfg.get("model_context_windows") or {}).items():
+            if m_key.lower() == bare:
+                return int(ctx_val)
+        if cfg.get("default_context_window"):
+            return int(cfg["default_context_window"])
+        model_name = rest   # anahtar denetimi çağrıda yapılır; burada yalnızca ad lazım
+
     clean_name = model_name.split("/")[-1].lower()
+
+    # 0. Ollama: num_ctx ayarlardan gelir (model_context_windows'ta acik sinir varsa onu asmaz)
+    if model_name.lower().startswith("ollama/") or model_name.lower().startswith("ollama:"):
+        ollama_ctx = _ollama_configured_ctx()
+        explicit = _explicit_model_ctx(clean_name)
+        return min(explicit, ollama_ctx) if explicit else ollama_ctx
 
     # 1. Config'den dene
     try:
@@ -249,6 +419,22 @@ def trim_prompt_to_context(
     return system_prompt, trimmed_user
 
 
+
+class ThinkBudgetExhausted(ValueError):
+    """Model çıktı bütçesinin tamamını düşünmeye (reasoning) harcadı, cevap boş kaldı."""
+
+
+def _is_non_transient_error(exc: Exception) -> bool:
+    """Tekrar denemekle düzelmeyecek litellm hataları (auth / bad request / not found)."""
+    if isinstance(exc, MissingProviderKey):
+        return True
+    try:
+        import litellm
+        return isinstance(exc, (litellm.AuthenticationError, litellm.BadRequestError, litellm.NotFoundError))
+    except Exception:
+        return False
+
+
 def call_llm_stream(
     messages: list[dict],
     model: Optional[str] = None,
@@ -256,6 +442,7 @@ def call_llm_stream(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     think_mode: Optional[bool] = None,
+    role: Optional[str] = None,
 ) -> str:
     """
     Genel amaçlı, keyfi bir `messages` listesiyle çalışan streaming completion.
@@ -272,28 +459,35 @@ def call_llm_stream(
 
     selected_model = model or AGENT_MODELS.get("coordinator") or list(AGENT_MODELS.values())[0]
     temp = _settings.temperature if temperature is None else temperature
-    think = _settings.think_mode if think_mode is None else think_mode
-    max_tok = _settings.max_tokens if max_tokens is None else max_tokens
+    # Rol verilmezse bu fonksiyon koordinator sohbeti icindir
+    think = think_enabled_for(role or "coordinator") if think_mode is None else think_mode
+    ctx_window = get_model_context_window(selected_model)
+    prompt_tok = sum(estimate_tokens(m.get("content", "")) for m in messages)
+    requested = _settings.max_output_tokens if max_tokens is None else max_tokens
+    # Sessiz max() yok: cikti her zaman ctx - prompt - 256 icinde kalir
+    max_tok = compute_max_output(ctx_window, prompt_tok, requested)
 
-    if is_ollama_provider(selected_model, LLM_PARAMS.get("api_base", "")):
+    route = resolve_model_route(selected_model)
+    if is_ollama_provider(route["model"], route["api_base"]):
         return call_ollama_chat(
             messages=messages,
-            model=selected_model,
-            api_base=LLM_PARAMS.get("api_base", "http://localhost:11434"),
+            model=route["model"],
+            api_base=route["api_base"] or "http://localhost:11434",
             stream=True,
             on_token=on_token,
             think_mode=think,
             temperature=temp,
-            max_tokens=min(max_tok, 2048),
+            max_tokens=max_tok,
+            num_ctx=ctx_window,
         )
 
     comp_kwargs = {
-        "model": selected_model,
+        "model": route["model"],
         "messages": messages,
         "temperature": temp,
-        "max_tokens": max(max_tok, 4096) if think else max_tok,
-        "api_base": LLM_PARAMS["api_base"],
-        "api_key": LLM_PARAMS["api_key"],
+        "max_tokens": max_tok,
+        "api_base": route["api_base"],
+        "api_key": route["api_key"],
         "stream": True,
     }
     is_thinking_model = any(k in selected_model.lower() for k in ("nemotron", "deepseek", "kimi", "r1"))
@@ -303,7 +497,7 @@ def call_llm_stream(
             "reasoning_budget": min(max_tok, 16384),
         }
 
-    with ColdStartWatcher(selected_model, api_base=LLM_PARAMS.get("api_base", "")):
+    with ColdStartWatcher(selected_model, api_base=route["api_base"]):
         resp = completion(**comp_kwargs)
         resp_iter = iter(resp)
         first_chunk = next(resp_iter, None)
@@ -342,12 +536,15 @@ def call_llm(
     max_retries: int = 3,
     retry_delay: float = 5.0,
     fallback_models: Optional[list[str]] = None,
+    temperature: Optional[float] = None,
 ) -> str:
     """
-    LLM'e senkron istek gönder ve metin yanıtı döndür.
+    LLM'e senkron istek gönder ve metin yanıtı döndür. temperature verilirse ayardaki değerin yerine geçer.
     Model context window kontrolü, kurtarılamaz system prompt taşmasında fallback'e geçiş
     ve satır sınırlarına duyarlı prompt kırpma (trim) uygular.
     """
+    _cancel_point()  # engine: iptal istendiyse LLM cagrisina hic girme
+    _temp = LLM_PARAMS["temperature"] if temperature is None else temperature
     selected_model = model or AGENT_MODELS.get(agent_name, list(AGENT_MODELS.values())[0])
     model_chain = [selected_model]
     if fallback_models:
@@ -356,6 +553,7 @@ def call_llm(
                 model_chain.append(fb)
 
     last_exc: Optional[Exception] = None
+    total_waited = 0.0  # mantiksal cagri basina toplam backoff
 
     for m_idx, current_model in enumerate(model_chain):
         is_fallback = (m_idx > 0)
@@ -382,18 +580,25 @@ def call_llm(
         # 2. Context kontrolü & Satır duyarlı Trim
         curr_sys_prompt = system_prompt
         curr_user_prompt = user_prompt
-        if tot_tok > int(ctx_window * 0.85):
+        # Prompt limiti: %85 ya da (ctx - cikti butcesi - 256); hangisi kucukse (en az ctx/2)
+        try:
+            from settings import settings as _st
+            _reserve = int(_st.max_output_tokens) + 256
+        except Exception:
+            _reserve = 4096 + 256
+        prompt_limit = max(ctx_window // 2, min(int(ctx_window * 0.85), ctx_window - _reserve))
+        if tot_tok > prompt_limit:
             logger.warning(
-                "[CONTEXT-LIMIT] Prompt (%d tok) model context sınırının (%%85 = %d tok / model=%s) üstünde, kırpılıyor.",
+                "[CONTEXT-LIMIT] Prompt (%d tok) prompt limitinin (%d tok / model=%s) üstünde, kırpılıyor.",
                 tot_tok,
-                int(ctx_window * 0.85),
+                prompt_limit,
                 current_model,
             )
             curr_sys_prompt, curr_user_prompt = trim_prompt_to_context(
                 curr_sys_prompt,
                 curr_user_prompt,
-                max_allowed_tokens=ctx_window,
-                safety_ratio=0.85,
+                max_allowed_tokens=prompt_limit,
+                safety_ratio=1.0,
                 model_name=current_model,
             )
 
@@ -401,8 +606,16 @@ def call_llm(
             {"role": "system", "content": curr_sys_prompt},
             {"role": "user",   "content": curr_user_prompt},
         ]
+        # Cikti butcesi: prompt'tan arta kalan pencereyle sinirli (think + cikti ayni pencereyi paylasir)
+        prompt_tok_now = estimate_tokens(curr_sys_prompt) + estimate_tokens(curr_user_prompt)
+        out_tokens = compute_max_output(ctx_window, prompt_tok_now)
+        think_on = think_enabled_for(agent_name)
+        think_forced_off = False   # düşünme tüm bütçeyi yiyip boş cevap verdiyse sonraki denemelerde kapalı
+        think_seen = [0]
 
         for attempt in range(1, max_retries + 1):
+            _cancel_point()
+            think_seen[0] = 0
             try:
                 logger.info(
                     "[%s] → model=%s | attempt=%d | sys=%d tok | user=%d tok",
@@ -417,17 +630,21 @@ def call_llm(
                 else:
                     print(f"  [{agent_name}] LLM cagrisi yapiliyor... (deneme {attempt}/{max_retries})")
 
-                api_base = LLM_PARAMS.get("api_base", "")
-                is_local = is_local_endpoint(api_base, current_model)
+                route = resolve_model_route(current_model)   # `saglayici:model` -> o sağlayıcının adresi
+                api_base = route["api_base"]
+                is_local = is_local_endpoint(api_base, route["model"])
 
                 # Ollama provider ise doğrudan Ollama REST client kullan (sıfır hata)
-                if is_ollama_provider(current_model, api_base):
+                if is_ollama_provider(route["model"], api_base):
                     ollama_token_count = 0
                     t_ollama_start = time.time()
                     last_ollama_update = [0.0]
 
                     def _ollama_on_token(token: str, token_type: str):
                         nonlocal ollama_token_count
+                        _emit_token(token, token_type)
+                        if token_type != "content" and token:
+                            think_seen[0] += 1
                         if token_type == "content" and token:
                             ollama_token_count += 1
                             now = time.time()
@@ -440,13 +657,13 @@ def call_llm(
                     with ColdStartWatcher(current_model, api_base=api_base):
                         content = call_ollama_chat(
                             messages=messages,
-                            model=current_model,
+                            model=route["model"],
                             api_base=api_base or "http://localhost:11434",
                             stream=True,
                             on_token=_ollama_on_token,
-                            think_mode=False,
-                            temperature=LLM_PARAMS["temperature"],
-                            max_tokens=LLM_PARAMS["max_tokens"],
+                            think_mode=think_on,
+                            temperature=_temp,
+                            max_tokens=out_tokens,
                             num_ctx=ctx_window,
                             top_p=LLM_PARAMS.get("top_p"),
                             top_k=LLM_PARAMS.get("top_k"),
@@ -457,22 +674,24 @@ def call_llm(
                         print(f"\r  [INFO] ⚡ Yanıt alındı: {ollama_token_count} token ({elapsed_total:.1f}s — {tok_s_total:.1f} tok/s)                                \n", end="", flush=True)
                 else:
                     completion_kwargs = {
-                        "model": current_model,
+                        "model": route["model"],
                         "messages": messages,
-                        "temperature": LLM_PARAMS["temperature"],
-                        "max_tokens": LLM_PARAMS["max_tokens"],
+                        "temperature": _temp,
+                        "max_tokens": out_tokens,
                         "api_base": api_base,
-                        "api_key": LLM_PARAMS.get("api_key", ""),
+                        "api_key": route["api_key"],
                         "stream": True,
                     }
                     if "top_p" in LLM_PARAMS and LLM_PARAMS["top_p"] is not None:
                         completion_kwargs["top_p"] = LLM_PARAMS["top_p"]
 
                     is_thinking_model = any(k in current_model.lower() for k in ("nemotron", "deepseek", "kimi", "r1"))
-                    if is_thinking_model:
+                    if think_forced_off:
+                        completion_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+                    elif think_on or is_thinking_model:
                         completion_kwargs["extra_body"] = {
-                            "chat_template_kwargs": {"enable_thinking": True},
-                            "reasoning_budget": min(LLM_PARAMS["max_tokens"], 16384),
+                            "chat_template_kwargs": {"enable_thinking": bool(think_on)},
+                            "reasoning_budget": out_tokens,
                         }
 
                     # Canlı Streaming ve TTFT / Token / Hız Sayacı
@@ -496,16 +715,20 @@ def call_llm(
                             if d:
                                 chunks.append(d)
                                 token_count += 1
+                                _emit_token(d)
 
                         model_label = "Yerel model" if is_local else "Model"
 
                         for chunk in resp_iter:
                             delta = chunk.choices[0].delta if chunk.choices and hasattr(chunk.choices[0], "delta") else None
                             if delta:
+                                if getattr(delta, "reasoning_content", None) or getattr(delta, "thinking", None):
+                                    think_seen[0] += 1
                                 token = getattr(delta, "content", "") or ""
                                 if token:
                                     chunks.append(token)
                                     token_count += 1
+                                    _emit_token(token)
                                     now = time.time()
                                     if now - last_update >= 0.3:
                                         last_update = now
@@ -530,6 +753,12 @@ def call_llm(
                 print(f"  [{agent_name}] Yanit alindi.")
 
                 if not content or not content.strip():
+                    if think_seen[0] and not think_forced_off:
+                        # Aynı isteği tekrarlamak aynı sonucu verir: model tüm çıktı bütçesini düşünmeye harcadı.
+                        think_on, think_forced_off = False, True
+                        raise ThinkBudgetExhausted(
+                            f"LLM tüm çıktı bütçesini düşünmeye harcadı ({think_seen[0]} parça), cevap boş; "
+                            "sonraki deneme düşünme kapalı yapılacak.")
                     raise ValueError("LLM bos veya 0 karakterli yanit dondu.")
 
                 try:
@@ -546,10 +775,19 @@ def call_llm(
                 last_exc = exc
                 logger.warning("[%s] Deneme %d başarısız (%s): %s", agent_name, attempt, current_model, exc)
                 print(f"  [!] [{agent_name}] Hata ({current_model}, deneme {attempt}): {exc}")
+                # Geçici olmayan hatalarda (yanlış anahtar, geçersiz istek, olmayan model) tekrar denemenin anlamı yok
+                if _is_non_transient_error(exc):
+                    break
+                if isinstance(exc, ThinkBudgetExhausted) and attempt < max_retries:
+                    continue   # sunucu sağlıklı; beklemeden düşünme kapalı tekrar dene
                 if attempt < max_retries:
-                    print(f"     {retry_delay:.0f}s bekleniyor...")
-                    time.sleep(retry_delay)
-                    retry_delay *= 2
+                    sleep_for, retry_delay, keep_going = next_backoff(retry_delay, total_waited)
+                    if not keep_going:
+                        logger.warning("[%s] Toplam backoff siniri (%.0fs) asildi, vazgeciliyor.", agent_name, MAX_TOTAL_BACKOFF)
+                        break
+                    print(f"     {sleep_for:.0f}s bekleniyor...")
+                    time.sleep(sleep_for)
+                    total_waited += sleep_for
                 else:
                     # Model deneme hakkı bitti, eğer varsa zincirdeki bir sonraki fallback modeline geç
                     break

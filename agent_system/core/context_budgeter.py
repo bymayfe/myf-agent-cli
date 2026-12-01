@@ -107,7 +107,13 @@ class ContextBudgeter:
             used_tokens += estimate_tokens(msg.get("content", ""))
 
         avg_turn = self.get_avg_tokens_per_turn(model_name)
-        return max(0, max_safe - (used_tokens + avg_turn))
+        # Cikti icin ayrilan pay (settings.max_output_tokens) pencereden dusulur
+        try:
+            from settings import settings as _s
+            reserve = int(_s.max_output_tokens)
+        except Exception:
+            reserve = 0
+        return max(0, max_safe - (used_tokens + avg_turn + reserve))
 
     def should_summarize(
         self,

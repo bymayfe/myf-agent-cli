@@ -23,7 +23,9 @@ from typing import Any
 
 _HERE = Path(__file__).parent
 _SYSTEM_ROOT = _HERE.parent
-_PATH = _SYSTEM_ROOT / "settings.json" if (_SYSTEM_ROOT / "settings.json").exists() else _HERE / "settings.json"
+# MYF_SETTINGS_FILE / MYF_AGENTS_FILE / MYF_PROVIDERS_FILE: testler gerçek yapılandırmaya dokunmasın diye
+_PATH = (Path(os.environ["MYF_SETTINGS_FILE"]) if os.environ.get("MYF_SETTINGS_FILE")
+         else _SYSTEM_ROOT / "settings.json" if (_SYSTEM_ROOT / "settings.json").exists() else _HERE / "settings.json")
 logger = logging.getLogger(__name__)
 
 _MODEL_KEYS = {
@@ -49,6 +51,12 @@ _DEFAULTS: dict[str, Any] = {
     "max_tokens":        8192,
     "top_p":             0.95,
     "top_k":             40,
+    # Ollama num_ctx (prompt + think + cikti ayni pencereyi paylasir)
+    "ollama_num_ctx":    16384,
+    # Tek cagrida uretilecek azami cikti token'i (num_predict ust siniri)
+    "max_output_tokens": 4096,
+    # Think modu yalnizca bu roller icin acilir (global think_mode acik olsa bile)
+    "think_roles":       ["coordinator", "product_manager", "software_architect"],
 
     # ── Pipeline Modelleri (default_model ile otomatik senkron) ──
     # Planlama (PRD + Mimari)
@@ -73,6 +81,7 @@ _DEFAULTS: dict[str, Any] = {
     "permission_mode":   "ask",
     "auto_audit_log":    True,
     "execution_mode":    "sequential",  # "sequential" (1), "subagent" (2), "interactive" (3)
+    "chat_auto_apply":   True,          # mod 3: cevaptaki dosyaları yaz + test + otomatik düzeltme turu
 
     # ── Laya System 1 Karar Motoru (CPU / Fast Reflex) ──
     "enable_laya":       True,
@@ -158,7 +167,7 @@ class Settings:
     def _sync_with_agent_and_provider_configs(self) -> None:
         """Model ayarlarini agents_config.json ve providers_config.json ile senkronize et."""
         # 1. agents_config.json senkronizasyonu
-        agents_cfg_path = _SYSTEM_ROOT / "agents" / "agents_config.json"
+        agents_cfg_path = Path(os.environ.get("MYF_AGENTS_FILE") or (_SYSTEM_ROOT / "agents" / "agents_config.json"))
         if agents_cfg_path.exists():
             try:
                 agents_data = json.loads(agents_cfg_path.read_text(encoding="utf-8"))
@@ -177,7 +186,7 @@ class Settings:
                 logger.warning("Agent model senkronizasyonu başarısız (%s): %s", agents_cfg_path, exc)
 
         # 2. providers_config.json senkronizasyonu (Ollama icin)
-        providers_cfg_path = _SYSTEM_ROOT / "llm" / "providers_config.json"
+        providers_cfg_path = Path(os.environ.get("MYF_PROVIDERS_FILE") or (_SYSTEM_ROOT / "llm" / "providers_config.json"))
         if providers_cfg_path.exists():
             try:
                 prov_data = json.loads(providers_cfg_path.read_text(encoding="utf-8"))
@@ -254,6 +263,38 @@ class Settings:
     @max_tokens.setter
     def max_tokens(self, value: int) -> None:
         self._data["max_tokens"] = max(256, int(value))
+        self.save()
+
+    @property
+    def ollama_num_ctx(self) -> int:
+        return max(2048, int(self._data.get("ollama_num_ctx", 16384)))
+
+    @ollama_num_ctx.setter
+    def ollama_num_ctx(self, value: int) -> None:
+        self._data["ollama_num_ctx"] = max(2048, int(value))
+        self.save()
+
+    @property
+    def max_output_tokens(self) -> int:
+        return max(256, int(self._data.get("max_output_tokens", 4096)))
+
+    @max_output_tokens.setter
+    def max_output_tokens(self, value: int) -> None:
+        self._data["max_output_tokens"] = max(256, int(value))
+        self.save()
+
+    @property
+    def think_roles(self) -> list:
+        v = self._data.get("think_roles", ["coordinator", "product_manager", "software_architect"])
+        if isinstance(v, str):
+            v = [x.strip() for x in v.split(",") if x.strip()]
+        return list(v)
+
+    @think_roles.setter
+    def think_roles(self, value) -> None:
+        if isinstance(value, str):
+            value = [x.strip() for x in value.split(",") if x.strip()]
+        self._data["think_roles"] = list(value)
         self.save()
 
     @property
@@ -399,6 +440,10 @@ class Settings:
     def auto_audit_log(self, value: bool) -> None:
         self._data["auto_audit_log"] = bool(value)
         self.save()
+
+    @property
+    def chat_auto_apply(self) -> bool:
+        return bool(self._data.get("chat_auto_apply", True))
 
     @property
     def execution_mode(self) -> str:

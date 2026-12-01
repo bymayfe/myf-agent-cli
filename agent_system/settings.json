@@ -1,5 +1,5 @@
 {
-  "default_model": "openai/Qwen2.5-Coder-7B-Instruct-abliterated-Q5_K_M",
+  "default_model": "ollama/qwen3.5:9b",
   "coordinator_name": "MYF-Agent",
   "think_mode": true,
   "warmup": false,
@@ -8,10 +8,17 @@
   "max_tokens": 8192,
   "top_p": 0.95,
   "top_k": 40,
-  "planning_model": "openai/Qwen2.5-Coder-7B-Instruct-abliterated-Q5_K_M",
-  "code_model": "openai/Qwen2.5-Coder-7B-Instruct-abliterated-Q5_K_M",
-  "micro_fix_model": "openai/Qwen2.5-Coder-7B-Instruct-abliterated-Q5_K_M",
-  "coordinator_model": "openai/Qwen2.5-Coder-7B-Instruct-abliterated-Q5_K_M",
+  "ollama_num_ctx": 16384,
+  "max_output_tokens": 4096,
+  "think_roles": [
+    "coordinator",
+    "product_manager",
+    "software_architect"
+  ],
+  "planning_model": "ollama/qwen3.5:9b",
+  "code_model": "ollama/qwen3.5:9b",
+  "micro_fix_model": "ollama/qwen3.5:9b",
+  "coordinator_model": "ollama/qwen3.5:9b",
   "micro_fix_max_tries": 3,
   "full_autonomy_cap": 100,
   "repomap_tokens": 2048,

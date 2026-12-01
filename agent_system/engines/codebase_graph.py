@@ -11,6 +11,7 @@ codebase_graph.py — DeusData/codebase-memory-mcp Tabanlı Bilgi Grafiği ve Ko
 
 from __future__ import annotations
 import os
+import re
 import sys
 import json
 import logging
@@ -48,31 +49,56 @@ def _resolve_binary_path() -> Optional[Path]:
 _BINARY_PATH = _resolve_binary_path()
 
 
-def _readline_with_timeout(proc: Optional[subprocess.Popen], timeout: float = 3.0) -> Optional[str]:
-    """Process stdout'undan belirtilen timeout süresi içinde tek bir satır okur (asla kilitlenmez)."""
-    if proc is None or proc.stdout is None:
-        return None
-    try:
-        if sys.platform != "win32":
-            import select
-            r, _, _ = select.select([proc.stdout], [], [], timeout)
-            if r:
-                return proc.stdout.readline()
-            return None
-        else:
-            res = [None]
-            def _reader():
-                try:
-                    res[0] = proc.stdout.readline()
-                except Exception:
-                    pass
-            t = threading.Thread(target=_reader, daemon=True)
-            t.start()
-            t.join(timeout)
-            return res[0]
-    except Exception:
-        return None
+def _start_stdout_reader(proc: subprocess.Popen):
+    """stdout'u ayrı thread'de satır satır okuyup kuyruğa koyar. select+readline yarım satırda sonsuza dek
+    bloklanabiliyordu (bench b6: pipeline 15+ dk MCP cevabında takıldı); kuyruktan okuma gerçek timeout'ludur."""
+    import queue
+    q: "queue.Queue[Optional[str]]" = queue.Queue()
 
+    def _pump():
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        except Exception:
+            pass
+        q.put(None)  # EOF
+    threading.Thread(target=_pump, daemon=True, name="cbm-stdout").start()
+    return q
+
+
+def _read_response(q, want_id: int, timeout: float) -> Optional[dict]:
+    """Kuyruktan `id == want_id` olan JSON-RPC cevabını timeout içinde bekler; bildirim/eski cevapları atlar."""
+    import queue
+    import time
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        try:
+            line = q.get(timeout=left)
+        except queue.Empty:
+            return None
+        if line is None:
+            return None
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get("id") == want_id:
+            return data
+
+
+
+_ARCH_STAT_LINE = re.compile(r"^\s*(project:|aspects_hint:|total_nodes:|total_edges:|node_labels:|edge_types:|"
+                             r"[A-Z][A-Za-z_]+ \d+\s*$|\(cols:)")
+
+
+def _useful_arch_summary(arch: str) -> str:
+    """MCP mimari özetinden yalnızca sayaç/ipucu satırlarını atar (küçük projede özet = düğüm/kenar sayıları;
+    modele bilgi vermez, bağlam bütçesini yer). Geriye anlamlı satır kalmazsa boş döner."""
+    kept = [ln for ln in arch.splitlines() if ln.strip() and not _ARCH_STAT_LINE.match(ln)]
+    return "\n".join(kept)
 
 class CodebaseGraphEngine:
     """Yüksek performanslı Codebase Memory motoru (MCP Client - Cross-Platform)."""
@@ -80,6 +106,7 @@ class CodebaseGraphEngine:
     def __init__(self, binary_path: Optional[Path] = None):
         self.binary_path = binary_path or _BINARY_PATH
         self._proc: Optional[subprocess.Popen] = None
+        self._q = None
         self._req_id = 0
         self._lock = threading.RLock()
         self._project_cache: Dict[str, str] = {}  # abs_path -> project_name
@@ -113,7 +140,7 @@ class CodebaseGraphEngine:
                 [str(self.binary_path), "--ui=false"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,  # okunmayan PIPE dolunca MCP yazarken bloklanıyordu
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -132,9 +159,10 @@ class CodebaseGraphEngine:
                     "clientInfo": {"name": "myfcli", "version": "2.5"}
                 }
             }
+            self._q = _start_stdout_reader(self._proc)
             self._proc.stdin.write(json.dumps(init_req) + "\n")
             self._proc.stdin.flush()
-            init_resp = _readline_with_timeout(self._proc, timeout=4.0)
+            init_resp = _read_response(self._q, self._req_id, timeout=4.0)
             if not init_resp:
                 logger.warning("Codebase-memory MCP yanıt vermedi, devre dışı bırakıldı (AST fallback devrede).")
                 print("  ⚠️  [Codebase] Codebase-memory MCP servisi yanıt vermedi (kilitli/meşgul). Devre dışı bırakıldı -> Yerel AST Haritası devrede.")
@@ -169,12 +197,11 @@ class CodebaseGraphEngine:
             try:
                 self._proc.stdin.write(json.dumps(req) + "\n")
                 self._proc.stdin.flush()
-                raw_line = _readline_with_timeout(self._proc, timeout=float(timeout))
-                if not raw_line:
+                data = _read_response(self._q, self._req_id, timeout=float(timeout))
+                if data is None:
                     logger.warning("MCP tool (%s) zaman aşımına uğradı.", name)
                     self.close()
                     return None
-                data = json.loads(raw_line)
                 if "error" in data:
                     logger.warning("MCP tool hatası (%s): %s", name, data["error"])
                     return None
@@ -199,6 +226,7 @@ class CodebaseGraphEngine:
                 except Exception:
                     pass
                 self._proc = None
+                self._q = None
 
     def _get_or_index_project_name(self, project_dir: str) -> Optional[str]:
         """Verilen dizin için MCP proje ismini bul veya indeksle."""
@@ -329,6 +357,7 @@ class CodebaseGraphEngine:
                 self.index_repository(p_dir, mode="fast")
                 arch = self.get_architecture(p_dir)
                 ast_map = self._ast_fallback(p_dir)
+                arch = _useful_arch_summary(arch) if arch else arch
                 if arch and len(arch.strip()) > 20 and "error" not in arch.lower():
                     result = f"{ast_map}\n\n[Codebase Architecture Summary]\n{arch}"
                     self._repomap_cache[p_dir] = result

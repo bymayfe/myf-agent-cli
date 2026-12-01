@@ -15,6 +15,7 @@ Temel Özellikler:
 
 from __future__ import annotations
 import logging
+import os
 import re
 import time
 import threading
@@ -83,8 +84,10 @@ class LayaDecisionEngine:
                     # Yerel model yollarını öncelikle kontrol et
                     candidate_paths = [
                         Path(__file__).resolve().parent.parent.parent / "llama_server" / "models" / "laya",
-                        Path("/home/seyfettin/Desktop/Projects/private/llama_server/models/laya"),
                     ]
+                    _env_dir = os.environ.get("LAYA_MODEL_DIR")
+                    if _env_dir:
+                        candidate_paths.insert(0, Path(_env_dir))
                     for cand in candidate_paths:
                         if (cand / "rl_agent_config.json").exists() and (cand / "model.safetensors").exists():
                             self.model_name = str(cand)

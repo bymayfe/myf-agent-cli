@@ -366,8 +366,8 @@ def test_diff_engine_graduated_fuzzy_90_99_applied_with_warning():
     assert "return price + tax" in res_text
 
 
-def test_diff_engine_graduated_fuzzy_70_89_permission(monkeypatch):
-    """%70 - %89 arası bloklar permission_manager onayına göre uygulanmalı veya reddedilmeli."""
+def test_diff_engine_graduated_fuzzy_85_89_applied_with_guard(monkeypatch):
+    """%85-89 arası bloklar sentaks koruması geçerse uygulanır ve loglanır (permission gerekmez)."""
     orig = (
         "def calculate_tax(subtotal, tax_rate, discount, shipping_cost):\n"
         "    taxable_amount = subtotal - discount\n"
@@ -390,17 +390,10 @@ def test_diff_engine_graduated_fuzzy_70_89_permission(monkeypatch):
     )
     from permission_manager import permission_manager
 
-    # 1. Senaryo: Permission reddedildi
     monkeypatch.setattr(permission_manager, "check_permission", lambda *args, **kwargs: False)
     res_text, ok, msg = apply_surgical_edit(orig, fuzzy_search, file_path="algo.py")
-    assert ok is False
-    assert "onaylanmadı/reddedildi" in msg or "70-89%" in msg
-
-    # 2. Senaryo: Permission onaylandı
-    monkeypatch.setattr(permission_manager, "check_permission", lambda *args, **kwargs: True)
-    res_text2, ok2, msg2 = apply_surgical_edit(orig, fuzzy_search, file_path="algo.py")
-    assert ok2 is True
-    assert "kullanıcı onayı" in msg2 or "Fuzzy eşleşme" in msg2
+    assert ok is True
+    assert "FUZZY-APPLIED" in msg
 
 
 def test_diff_engine_fuzzy_below_70_rejected():
@@ -1005,7 +998,9 @@ def test_get_model_context_window():
     from llm_client import get_model_context_window
 
     # Yerel Ollama modelleri
-    assert get_model_context_window("ollama/qwen3.5:4b") == 8192
+    from settings import settings
+    # Ollama ctx settings.ollama_num_ctx'ten gelir; acik kucuk sinirlar (27b) asilmaz
+    assert get_model_context_window("ollama/qwen3.5:4b") == min(16384, settings.ollama_num_ctx)
     assert get_model_context_window("ollama/qwen3.8:27b") == 4096
 
     # Bulut / API modelleri
@@ -1306,7 +1301,8 @@ def test_context_budgeter_empty_db_fallback(tmp_path):
 
     assert avg_tokens is not None
     assert avg_tokens >= 500
-    assert avg_tokens == int(8192 * 0.20)
+    from llm_client import get_model_context_window
+    assert avg_tokens == int(get_model_context_window("ollama/qwen3.5:4b") * 0.20)
 
 
 def test_context_budgeter_with_sqlite_data(tmp_path):
@@ -1368,8 +1364,8 @@ def test_coordinator_agent_triggers_auto_summarize_integration(monkeypatch):
         sent_messages.extend(messages)
         return "Plan hazır."
 
-    monkeypatch.setattr("coordinator_agent.is_ollama_provider", lambda *args, **kwargs: True)
-    monkeypatch.setattr("coordinator_agent.call_ollama_chat", mock_call_ollama_chat)
+    # Koordinatör artık tek yoldan (llm_client.call_llm_stream) çağırıyor
+    monkeypatch.setattr("llm_client.call_llm_stream", mock_call_ollama_chat)
     monkeypatch.setattr("context_budgeter.context_budgeter.should_summarize", lambda *args, **kwargs: True)
 
     agent._call_llm()
@@ -1821,7 +1817,7 @@ def test_run_code_verification_node_ts_selected_for_react_native():
 
 
 def test_pytest_exit_code_5_not_treated_as_error():
-    """Pytest exit code 5 (0 items collected) aldığında sahte çökme veya hata üretmemeli."""
+    """Pytest exit code 5: test dosyası varken hiç test toplanmadıysa no_tests hatası (sahte çökme değil)."""
     import subprocess
     from unittest.mock import patch, MagicMock
     from test_runner import CodeVerifier
@@ -1847,7 +1843,7 @@ def test_pytest_exit_code_5_not_treated_as_error():
         with patch("subprocess.run", side_effect=fake_subprocess_run), \
              patch("permission_manager.permission_manager.check_permission", return_value=True):
             res = CodeVerifier.run_tests(td)
-            assert res["error"] is None
+            assert res["error_type"] == "no_tests"
             assert res["executed"] is True
             assert "0 test toplandi" in res["output"]
 
@@ -2054,3 +2050,720 @@ def test_test_runner_pinpoints_syntax_and_indentation_file(tmp_path):
 
 
 
+
+
+def test_add_missing_stdlib_imports():
+    from brain import _add_missing_stdlib_imports as fix
+    src = '"""Doc."""\nimport tempfile\n\n@pytest.fixture\ndef c(tmp_path):\n    return os.path.join(str(tmp_path), "x")\n'
+    out = fix(src, "tests/conftest.py")
+    assert out.splitlines()[:4] == ['"""Doc."""', "import os", "import pytest", "import tempfile"]
+    # zaten import edilmiş / yerel tanımlı / .py değil / sözdizimi bozuk: dokunma
+    assert fix("import pytest\n@pytest.fixture\ndef a(): pass\n", "t.py").count("import pytest") == 1
+    assert fix("def f(json):\n    return json.x\n", "t.py") == "def f(json):\n    return json.x\n"
+    assert fix("os.x\n", "a.js") == "os.x\n"
+    assert fix("def (:\n  os.x\n", "t.py") == "def (:\n  os.x\n"
+    # datetime gibi belirsiz adlar listede yok
+    assert fix("x = datetime.now()\n", "t.py") == "x = datetime.now()\n"
+
+
+def test_add_missing_stdlib_imports_bare_name():
+    from brain import _add_missing_stdlib_imports as fix
+    # m2b3 notcli: modül çıplak argüman olarak kullanılmış, hiç import edilmemiş
+    src = "import pytest\n\ndef test_a():\n    with pytest.MonkeyPatch.context() as mp:\n        mp.setattr(sys, 'argv', ['x'])\n"
+    assert fix(src, "tests/test_a.py").splitlines()[0] == "import sys"
+    # yerel bağlı ad (değişken/parametre) ise dokunma
+    assert "import time" not in fix("def f():\n    time = 3\n    return time\n", "t.py")
+
+
+def test_materialize_init_files(tmp_path):
+    import main
+    (tmp_path / "pkg").mkdir()
+    rest = main._materialize_init_files(["__init__.py", "pkg/__init__.py", "nopkg/__init__.py", "app.py"], str(tmp_path))
+    assert rest == ["app.py"]
+    assert (tmp_path / "pkg" / "__init__.py").read_text() == ""
+    assert not (tmp_path / "__init__.py").exists()
+
+
+def test_fixture_not_found_is_test_side(tmp_path):
+    from fix_engine import fixable_test_files
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "conftest.py").write_text("")
+    log = (f"file {tmp_path}/tests/test_todos.py, line 7\n"
+           "      def test_list(self, client):\nE       fixture 'client' not found\n")
+    assert fixable_test_files(log, str(tmp_path)) == {"tests/test_todos.py", "tests/conftest.py"}
+    # uygulama tarafı assertion hatası test tarafı sayılmaz
+    assert fixable_test_files("E   assert 500 == 200", str(tmp_path)) == set()
+
+
+def test_static_check_test_findings_are_test_side(tmp_path):
+    from fix_engine import fixable_test_files
+    log = "[STATIC-IMPORT-CHECK] 1 problem(s) found before running tests:\n- [framework_misuse] tests/test_todo.py:4 Never import from conftest"
+    assert fixable_test_files(log, str(tmp_path)) == {"tests/test_todo.py"}
+    mixed = log + "\n- [missing_name] run.py:1 imports 'x'"
+    assert fixable_test_files(mixed, str(tmp_path)) == set()
+
+
+def test_drop_conftest_fixture_imports(tmp_path):
+    from brain import _drop_conftest_fixture_imports as drop
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "conftest.py").write_text(
+        "import pytest\n@pytest.fixture\ndef client():\n    return 1\ndef helper():\n    return 2\n")
+    src = "from conftest import client\nimport pytest\n\ndef test_a(client):\n    assert client\n"
+    assert drop(src, "tests/test_a.py", str(tmp_path)).splitlines()[0] == "import pytest"
+    keep = "from conftest import client, helper\n"
+    assert drop(keep, "tests/test_a.py", str(tmp_path)) == keep
+    assert drop(src, "app.py", str(tmp_path)) == src
+
+
+def test_missing_package_from_error():
+    from test_runner import _missing_package_from_error as f, _append_requirement
+    assert f("E   RuntimeError: The starlette.testclient module requires the httpx2 package to be installed.") == "httpx2"
+    assert f("E       $ pip install httpx2\n") == "httpx2"
+    assert f("ModuleNotFoundError: No module named 'yaml'") == "PyYAML"
+    assert f("AssertionError") is None
+
+
+def test_append_requirement(tmp_path):
+    from test_runner import _append_requirement
+    (tmp_path / "requirements.txt").write_text("fastapi>=0.1\n")
+    _append_requirement(tmp_path, "httpx2")
+    _append_requirement(tmp_path, "FastAPI")
+    assert (tmp_path / "requirements.txt").read_text().splitlines() == ["fastapi>=0.1", "httpx2"]
+
+
+def test_add_missing_local_imports(tmp_path):
+    from brain import _add_missing_local_imports as fix
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("")
+    (tmp_path / "app" / "database.py").write_text("def get_db():\n    yield 1\nSessionLocal = None\n")
+    (tmp_path / "app" / "other.py").write_text("def dup():\n    pass\n")
+    (tmp_path / "app" / "other2.py").write_text("def dup():\n    pass\n")
+    src = "from fastapi import Depends\n\ndef r(db=Depends(get_db)):\n    return dup(), len(db)\n"
+    out = fix(src, "app/router.py", str(tmp_path))
+    assert out.splitlines()[0] == "from app.database import get_db"
+    assert "import dup" not in out   # iki tanım: belirsiz, dokunma
+    # döngü: database router'ı import ediyorsa ekleme
+    (tmp_path / "app" / "database.py").write_text("from app.router import x\ndef get_db():\n    yield 1\n")
+    assert fix(src, "app/router.py", str(tmp_path)) == src
+    # tanımlı/builtin adlar dokunulmaz
+    assert fix("def f():\n    return len([])\n", "app/x.py", str(tmp_path)) == "def f():\n    return len([])\n"
+
+
+def test_ran_passed_and_broke_test_run():
+    import main
+    assert main._ran_passed({"passed": 6, "failed": 6, "errors": 7, "error": "x"}) == 6
+    assert main._ran_passed({"passed": 0, "failed": 3, "errors": 0}) is None
+    assert main._ran_passed({"error": "ImportError"}) is None
+    assert main._broke_test_run({"error": "ImportError while loading conftest"}) is True
+    assert main._broke_test_run({"error": "1 failed", "passed": 1, "failed": 1, "errors": 0}) is False
+    assert main._broke_test_run({"error": None}) is False
+
+
+def test_external_import_sources(tmp_path):
+    from brain import _add_missing_local_imports as fix
+    (tmp_path / "app.py").write_text("from flask import Flask\napp = Flask(__name__)\n")
+    (tmp_path / "db.py").write_text("from sqlalchemy.orm import sessionmaker\nS = sessionmaker()\n")
+    src = "bp = Blueprint('x', __name__)\nS2 = sessionmaker()\nx: Optional[int] = None\ny = APIRouter()\n"
+    out = fix(src, "routes.py", str(tmp_path))
+    assert "from flask import Blueprint" in out            # flask projede kullanılıyor
+    assert "from sqlalchemy.orm import sessionmaker" in out  # başka dosyada aynen import edilmiş
+    assert "from typing import Optional" in out             # stdlib
+    assert "APIRouter" not in out.split("\n", 3)[-1] or "from fastapi" not in out  # fastapi projede yok
+
+
+def test_fix_dataclass_field_order():
+    from brain import _fix_dataclass_field_order as fix
+    src = ("from dataclasses import dataclass, field\n\n@dataclass\nclass Todo:\n    id: int = 0\n"
+           "    title: str\n    done: bool = False\n    note: str\n\n    def f(self):\n        return 1\n")
+    out = fix(src, "models.py")
+    body = out.splitlines()[4:8]
+    assert body == ["    title: str", "    note: str", "    id: int = 0", "    done: bool = False"]
+    ns = {}
+    exec(out, ns)
+    assert ns["Todo"]("t", "n").id == 0
+    ok = "from dataclasses import dataclass\n@dataclass\nclass A:\n    x: int\n    y: int = 1\n"
+    assert fix(ok, "m.py") == ok
+    kw = "from dataclasses import dataclass\n@dataclass(kw_only=True)\nclass A:\n    y: int = 1\n    x: int\n"
+    assert fix(kw, "m.py") == kw
+
+
+def test_unterminated_fence_and_leaked_findings():
+    from code_parser import extract_code_blocks
+    t = ("```python\n# FILE: tests/conftest.py\nimport pytest\n\n## Bulgular\n- a: sorun görülmedi\n\n"
+         "```python\n# FILE: tests/test_app.py\ndef test_a():\n    assert 1\n```\n")
+    bl = {b["filename"]: b["content"] for b in extract_code_blocks(t)}
+    assert set(bl) == {"tests/conftest.py", "tests/test_app.py"}
+    assert "Bulgular" not in bl["tests/conftest.py"]
+    assert "def test_a" in bl["tests/test_app.py"]
+
+
+def test_drop_cyclic_unused_imports(tmp_path):
+    from brain import _drop_cyclic_unused_imports
+    (tmp_path / "app.py").write_text("from models import db, Todo\napp = 1\n")
+    src = "from flask import Flask\nfrom app import create_app, app\n\ndb = None\nclass Todo: pass\n\ndef create_app():\n    return app\n"
+    out = _drop_cyclic_unused_imports(src, "models.py", tmp_path)
+    assert "from app import app\n" in out and "create_app," not in out
+    # karşı modül bu dosyayı import etmiyorsa dokunma
+    (tmp_path / "app.py").write_text("x = 1\n")
+    assert _drop_cyclic_unused_imports(src, "models.py", tmp_path) == src
+
+
+def test_result_score_and_code_restore(tmp_path):
+    from main import _result_score, _restore_code_snapshot, _snapshot_project
+    assert _result_score({"passed": 9, "failed": 1, "errors": 0}) > _result_score({"passed": 0, "failed": 0, "errors": 10})
+    assert _result_score({"error": "boom"}) == (0, -1)
+    (tmp_path / "app.py").write_text("good\n")
+    snap = _snapshot_project(str(tmp_path))
+    (tmp_path / "app.py").write_text("bad\n")
+    (tmp_path / "extra.py").write_text("x\n")
+    (tmp_path / "README.md").write_text("docs\n")
+    _restore_code_snapshot(str(tmp_path), snap)
+    assert (tmp_path / "app.py").read_text() == "good\n"
+    assert not (tmp_path / "extra.py").exists() and (tmp_path / "README.md").exists()
+
+
+def test_decorate_conftest_fixtures():
+    import ast
+    from brain import _decorate_conftest_fixtures
+    conf = "def sample(tmp_path):\n    return tmp_path\n\ndef rows():\n    return []\n\ndef helper():\n    return 1\n"
+    tests = [ast.parse("def test_a(sample, rows):\n    assert helper()\n")]
+    out = _decorate_conftest_fixtures(conf, tests)
+    assert "import pytest" in out
+    assert "@pytest.fixture\ndef sample" in out and "@pytest.fixture\ndef rows" in out
+    assert "@pytest.fixture\ndef helper" not in out   # doğrudan çağrılıyor
+
+
+def test_pytest_plugin_reports_5xx_body(tmp_path):
+    import subprocess, sys, os
+    (tmp_path / "test_x.py").write_text(
+        "from flask import Flask, jsonify\n"
+        "app = Flask(__name__)\n"
+        "@app.post('/t')\n"
+        "def t():\n    return jsonify(error='boom detail'), 500\n"
+        "def test_t():\n    assert app.test_client().post('/t').status_code == 201\n")
+    env = dict(os.environ, PYTHONPATH=os.path.abspath("engines"))
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "myf_pytest_plugin", "test_x.py"],
+                       cwd=tmp_path, capture_output=True, text=True, env=env)
+    assert "boom detail" in r.stdout
+
+
+def test_traceback_keeps_server_section_and_drops_lib_frames():
+    from test_runner import _clean_and_truncate_traceback
+    out = ("x" * 4000 + "\n"
+           '  File "/v/site-packages/flask/app.py", line 1, in wsgi\n    response = self.full()\n'
+           "----- server 5xx responses (body returned by the app) -----\nPOST /t raised:\nTypeError: boom\n"
+           "===== short test summary =====\n" + "y" * 3000)
+    r = _clean_and_truncate_traceback(out)
+    assert "TypeError: boom" in r and "site-packages" not in r and len(r) < 4000
+
+
+def test_inject_fixture_params():
+    from brain import _inject_fixture_params
+    src = ("import pytest\n@pytest.fixture\ndef low():\n    return 1\n\n"
+           "@pytest.fixture\ndef cart(empty):\n    c = empty\n    c.add(low)\n    return c\n\n"
+           "def test_x():\n    assert low == 1\n\ndef test_y(low):\n    low = 2\n")
+    out = _inject_fixture_params(src, {"low", "empty", "cart"})
+    assert "def cart(empty, low):" in out and "def test_x(low):" in out and "def test_y(low):" in out
+
+
+def test_remove_test_artifacts(tmp_path):
+    from test_runner import _project_files, _remove_test_artifacts
+    (tmp_path / "app.py").write_text("x")
+    (tmp_path / ".venv").mkdir(); 
+    before = _project_files(tmp_path)
+    (tmp_path / "<sqlite3.Connection object at 0x1>").write_text("")
+    (tmp_path / ".venv" / "lib.py").write_text("")
+    assert _remove_test_artifacts(tmp_path, before) == ["<sqlite3.Connection object at 0x1>"]
+    assert (tmp_path / "app.py").exists() and (tmp_path / ".venv" / "lib.py").exists()
+
+
+def test_merge_partial_python():
+    from brain import _merge_partial_python
+    orig = ("import sqlite3\n\nDB = 'a.db'\n\n\ndef get_db(p):\n    return sqlite3.connect(p)\n\n\n"
+            "def add(conn, t):\n    return 1\n\n\ndef remove(conn, i):\n    return False\n\n\n"
+            "def listing(conn):\n    return []\n\n\nif __name__ == '__main__':\n    print(1)\n")
+    frag = "import json\n\nDB = 'b.db'\n\ndef remove(conn, i):\n    return True\n\ndef extra():\n    return json.dumps({})\n"
+    out = _merge_partial_python(orig, frag, "repo.py")
+    assert "def get_db(p):" in out and "def add(conn, t):" in out and "def listing(conn):" in out
+    assert "return True" in out and "return False" not in out
+    assert "import json" in out and "DB = 'b.db'" in out and "a.db" not in out
+    assert out.index("def extra") < out.index("if __name__")
+    # tam yeniden yazım (tüm tanımlar var) dokunulmaz
+    full = orig.replace("return False", "return True")
+    assert _merge_partial_python(orig, full, "repo.py") == full
+
+
+def test_merge_partial_keeps_imports_for_single_def():
+    from brain import _merge_partial_python
+    orig = "import sqlite3\nimport os\n\nPATH = os.getcwd()\n\n\ndef get_db(p):\n    conn = sqlite3.connect(p)\n    conn.row_factory = None\n    return conn\n"
+    frag = "def get_db(p):\n    return sqlite3.connect(str(p))\n"
+    out = _merge_partial_python(orig, frag, "db.py")
+    assert "import sqlite3" in out and "PATH = os.getcwd()" in out and "str(p)" in out
+
+
+def test_mcp_call_tool_times_out_on_partial_line(tmp_path):
+    import sys, time
+    from pathlib import Path
+    from codebase_graph import CodebaseGraphEngine
+    fake = tmp_path / "fake_mcp.py"
+    fake.write_text(
+        "import sys, json, time\n"
+        "req = json.loads(sys.stdin.readline())\n"
+        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','method':'note'})+'\\n')\n"
+        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{}})+'\\n'); sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "sys.stdout.write('{\"jsonrpc\": \"2.0\", \"id\"'); sys.stdout.flush()\n"
+        "time.sleep(30)\n")
+    wrapper = tmp_path / "fake_bin"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {fake}\n")
+    wrapper.chmod(0o755)
+    eng = CodebaseGraphEngine(binary_path=Path(wrapper))
+    t0 = time.monotonic()
+    assert eng.call_tool("search_graph", {}, timeout=1) is None
+    assert time.monotonic() - t0 < 6
+
+
+def test_preserve_imported_defs(tmp_path):
+    from brain import _preserve_imported_defs
+    (tmp_path / "app.py").write_text("from db import init_db, get_connection\n")
+    orig = "import sqlite3\n\ndef get_connection(p):\n    return sqlite3.connect(p)\n\ndef init_db(c):\n    c.execute('x')\n\ndef helper():\n    return 1\n"
+    new = "import sqlite3\n\ndef connect(p):\n    return sqlite3.connect(p)\n\ndef init_db(c):\n    c.execute('y')\n"
+    out = _preserve_imported_defs(orig, new, "db.py", tmp_path)
+    assert "def get_connection(p):" in out and "c.execute('y')" in out and "c.execute('x')" not in out
+    assert "def helper" not in out   # kimse import etmiyor: silinmesi serbest
+
+
+def test_fix_unregistered_routers(tmp_path):
+    from brain import _fix_unregistered_routers
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text(
+        "from flask import Flask\n\ndef create_app(p):\n    app = Flask(__name__)\n    app.config['D'] = p\n    return app\n")
+    (tmp_path / "app" / "routes.py").write_text(
+        "from flask import Blueprint\nfrom app import create_app\nbp = Blueprint('t', __name__)\n")
+    assert _fix_unregistered_routers(tmp_path) == ["app/__init__.py"]
+    txt = (tmp_path / "app" / "__init__.py").read_text()
+    assert "    from app.routes import bp" in txt and "    app.register_blueprint(bp)\n    return app" in txt
+    assert _fix_unregistered_routers(tmp_path) == []   # artık kayıtlı
+
+
+def test_protect_passing_tests(tmp_path):
+    import json
+    from brain import _protect_passing_tests
+    (tmp_path / ".myfcli").mkdir()
+    (tmp_path / ".myfcli" / "test_outcomes.json").write_text(json.dumps({
+        "tests/test_a.py::test_ok": "passed", "tests/test_a.py::test_bad": "failed",
+        "tests/test_a.py::TestC::test_m": "passed", "tests/test_a.py::test_p[1]": "passed",
+        "tests/test_a.py::test_p[2]": "failed"}))
+    orig = ("def test_ok():\n    assert 1\n\ndef test_bad():\n    assert 0\n\ndef test_p(x):\n    assert x\n\n"
+            "class TestC:\n    def test_m(self):\n        assert 1\n")
+    new = ("def test_ok():\n    assert 2 == 3\n\ndef test_bad():\n    assert 1\n\ndef test_p(x):\n    assert x > 0\n\n"
+           "class TestC:\n    def test_other(self):\n        assert 1\n")
+    out = _protect_passing_tests(orig, new, "tests/test_a.py", tmp_path)
+    assert "def test_ok():\n    assert 1\n" in out          # geçen test geri kondu
+    assert "def test_bad():\n    assert 1" in out             # başarısız test değişebilir
+    assert "assert x > 0" in out                              # parametrelerden biri başarısız: serbest
+    assert "def test_m(self)" in out and "def test_other(self)" in out
+
+
+def test_protect_passing_fixtures(tmp_path):
+    import json
+    from brain import _protect_passing_fixtures
+    (tmp_path / ".myfcli").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text(
+        "def test_ok(good):\n    assert good\n\ndef test_bad(bad):\n    assert bad\n\n"
+        "def test_chain(derived):\n    assert derived\n")
+    (tmp_path / ".myfcli" / "test_outcomes.json").write_text(json.dumps({
+        "tests/test_a.py::test_ok": "passed", "tests/test_a.py::test_bad": "error",
+        "tests/test_a.py::test_chain": "passed"}))
+    orig = ("import os\nimport pytest\n\n@pytest.fixture\ndef good():\n    return os.sep\n\n"
+            "@pytest.fixture\ndef bad():\n    yield missing\n\n"
+            "@pytest.fixture\ndef base():\n    return 1\n\n"
+            "@pytest.fixture\ndef derived(base):\n    return base\n")
+    new = ("import pytest\n\n@pytest.fixture\ndef good():\n    return None\n\n"
+           "@pytest.fixture\ndef bad():\n    yield 1\n")
+    out = _protect_passing_fixtures(orig, new, "tests/conftest.py", tmp_path)
+    assert "return os.sep" in out and "import os" in out     # geçen testin fixture'ı geri kondu (+ import)
+    assert "yield 1" in out                                   # başarısız testin de kullandığı fixture serbest
+    assert "def derived(base)" in out and "def base()" in out  # silinen zincir geri eklendi
+    compile(out, "conftest.py", "exec")
+
+
+def test_move_tests_out_of_conftest(tmp_path):
+    from brain import _move_tests_out_of_conftest
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_cart.py").write_text(
+        "from cart import Cart\n\n\nclass TestAdd:\n    def test_x(self):\n        assert 0\n")
+    conf = ("import pytest\nfrom cart import Product\n\n\n@pytest.fixture\ndef p():\n    return 1\n\n\n"
+            "@pytest.fixture\ndef test_rows():\n    return []\n\n\n"
+            "class TestAdd:\n    def test_x(self, p):\n        assert Product\n\n\n"
+            "def test_new():\n    with pytest.raises(ValueError):\n        raise ValueError\n")
+    out = _move_tests_out_of_conftest(conf, "tests/conftest.py", tmp_path)
+    assert "TestAdd" not in out and "test_new" not in out and "def p()" in out
+    assert "def test_rows()" in out                                 # test_ adlı fixture taşınmaz
+    moved = (tmp_path / "tests" / "test_cart.py").read_text()
+    assert "assert Product" in moved and "assert 0" not in moved   # aynı adlı sınıf yerine geçti
+    assert "def test_new" in moved and "from cart import Product" in moved and "import pytest" in moved
+    compile(moved, "test_cart.py", "exec")
+
+
+def test_copy_conftest_helpers():
+    from brain import _copy_conftest_helpers
+    conf = ("import pytest\nfrom datetime import datetime\n\nPREFIX = '1.2.3.4'\n\n\n"
+            "def _ts():\n    return datetime(2024, 1, 1).isoformat()\n\n\n"
+            "def make_line():\n    return PREFIX + ' ' + _ts()\n\n\n"
+            "@pytest.fixture\ndef fx():\n    return make_line()\n")
+    test = "from parser import parse\n\n\ndef test_a(fx):\n    assert parse(make_line())\n"
+    out = _copy_conftest_helpers(test, conf)
+    assert "def make_line()" in out and "def _ts()" in out and "PREFIX = " in out
+    assert "from datetime import datetime" in out and "def fx" not in out
+    assert out.index("from parser import parse") < out.index("def make_line")
+    compile(out, "t.py", "exec")
+    assert _copy_conftest_helpers(out, conf) == out        # idempotent: artık tanımlı
+
+
+def test_hint_content_passed_as_path():
+    from error_hints import get_hints
+    err = "Captured stderr call\nHata: Dosya bulunamadı: urun,adet,birim_fiyat\nElma,10,5.50\n"
+    assert any("file CONTENT" in h for h in get_hints(err))
+    err2 = "FileNotFoundError: [Errno 2] No such file or directory: 'a,b\\n1,2'"
+    assert any("file CONTENT" in h for h in get_hints(err2))
+    assert not any("file CONTENT" in h for h in get_hints("No such file or directory: 'data.csv'"))
+
+
+def test_drop_builtin_fixture_overrides():
+    from brain import _drop_builtin_fixture_overrides
+    src = ("import pytest\n\n\n@pytest.fixture\ndef tmp_path(request):\n    return 'x.db'\n\n\n"
+           "@pytest.fixture\ndef db_path(tmp_path):\n    return tmp_path / 'a.db'\n\n\n"
+           "def monkeypatch():\n    pass\n")
+    out = _drop_builtin_fixture_overrides(src)
+    assert "def tmp_path" not in out and "def db_path(tmp_path)" in out
+    assert "def monkeypatch" in out            # dekore değil: fixture değil, dokunulmaz
+    assert _drop_builtin_fixture_overrides(out) == out
+
+
+def test_fix_shadowed_local_imports(tmp_path):
+    from brain import _fix_shadowed_local_imports
+    (tmp_path / "models.py").write_text("def add_todo(conn, title):\n    return 1\n")
+    src = ("from flask import jsonify\nfrom models import Todo, add_todo\n\n\n"
+           "def add_todo():\n    # başlık: çağrı\n    r = add_todo(get_db(), 'ş')\n    return jsonify(r)\n\n\n"
+           "def other():\n    return add_todo()\n")
+    out = _fix_shadowed_local_imports(src, "routes.py", tmp_path)
+    assert "from models import Todo, add_todo as _models_add_todo" in out
+    assert "r = _models_add_todo(get_db(), 'ş')" in out
+    assert "return add_todo()" in out and "def add_todo():" in out
+    compile(out, "routes.py", "exec")
+    assert _fix_shadowed_local_imports(out, "routes.py", tmp_path) == out
+
+
+def test_dedupe_moved_tests(tmp_path):
+    from brain import _dedupe_moved_tests
+    (tmp_path / "tests").mkdir()
+    moved = tmp_path / "tests" / "test_from_conftest.py"
+    moved.write_text("def test_a(client):\n    assert 0\n\n\ndef test_b():\n    assert 0\n")
+    _dedupe_moved_tests("def test_a(client):\n    assert 1\n", "tests/test_api.py", tmp_path)
+    assert "test_a" not in moved.read_text() and "test_b" in moved.read_text()
+    _dedupe_moved_tests("def test_b():\n    assert 1\n", "tests/test_api.py", tmp_path)
+    assert not moved.exists()
+
+
+def test_hint_argparse_systemexit():
+    from error_hints import get_hints
+    assert any("argparse" in h for h in get_hints("E       SystemExit: 2\nFAILED tests/test_main.py::test_parse_args"))
+    assert not any("argparse" in h for h in get_hints("SystemExit: 0"))
+
+
+def test_hint_numeric_type_mismatch():
+    from error_hints import get_hints
+    assert any("wrong type" in h for h in get_hints("ValueError: Unknown format code 'f' for object of type 'str'"))
+    assert any("wrong type" in h for h in get_hints("AttributeError: 'float' object has no attribute 'quantize'"))
+    assert any("str is compared" in h for h in get_hints("AssertionError: assert '200' == 200"))
+    assert not get_hints("assert 0 == 2")
+
+
+def test_fix_uncalled_route_registrars(tmp_path):
+    from brain import _fix_uncalled_route_registrars
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask\n\n\ndef create_app(db_path):\n    app = Flask(__name__)\n    return app\n\n\n"
+        "def register_routes(app):\n    @app.route('/x')\n    def x():\n        return 'x'\n\n\n"
+        "def create_app_v2(db_path):\n    app = Flask(__name__)\n    register_routes(app)\n    return app\n")
+    (tmp_path / "views.py").write_text("def add_api(app):\n    app.add_url_rule('/y', 'y', lambda: 'y')\n")
+    assert _fix_uncalled_route_registrars(tmp_path) == ["app.py"]
+    src = (tmp_path / "app.py").read_text()
+    fn = src.split("def register_routes")[0]
+    assert "    register_routes(app)" in fn and "from views import add_api" in fn and "add_api(app)" in fn
+    assert _fix_uncalled_route_registrars(tmp_path) == []        # artık çağrılıyor
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("app_t", tmp_path / "app.py")
+    import sys
+    sys.path.insert(0, str(tmp_path))
+    try:
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        c = m.create_app("x").test_client()
+        assert c.get("/x").status_code == 200 and c.get("/y").status_code == 200
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("views", None)
+
+
+def test_full_file_uniform_indent_is_dedented():
+    from diff_engine import apply_surgical_edit
+    orig = "def a():\n    return 1\n"
+    new, ok, msg = apply_surgical_edit(orig, "    def a():\n        return 2\n", "m.py")
+    assert ok and new.startswith("def a():") and "return 2" in new
+
+
+def test_syntax_guard_shows_marked_context():
+    from diff_engine import apply_surgical_edit
+    orig = "def a():\n    return 1\n"
+    _, ok, msg = apply_surgical_edit(orig, "def a():\n    return (1\n\nx = 2\n", "m.py")
+    assert not ok and "█" in msg and "satır" in msg
+
+
+def test_extract_code_blocks_marks_truncated_tail():
+    from code_parser import extract_code_blocks
+    t = "```python\n# FILE: a.py\nx = 1\n```\n\n```python\n# FILE: b.py\ndef f():\n    # hmm\n"
+    bs = extract_code_blocks(t)
+    assert [b["filename"] for b in bs] == ["a.py", "b.py"]
+    assert bs[-1].get("truncated") and not bs[0].get("truncated")
+    assert not any(b.get("truncated") for b in extract_code_blocks("```python\n# FILE: a.py\nx = 1\n```\n"))
+
+
+def test_salvage_truncated_python_restores_lost_methods():
+    from brain import salvage_truncated_python
+    orig = ("import math\n\nclass Cart:\n    def add(self, x):\n        return x\n\n"
+            "    def total(self):\n        return 0.0\n\n    def apply_discount(self, code):\n        raise ValueError(code)\n\n"
+            "def helper():\n    return 1\n")
+    rambling = "        # Bu yüzden haritada (name, price) çifti tutmalıyız diye düşünüyorum\n" * 40
+    new = "class Cart:\n    def add(self, x):\n        return x * 2\n\n    def total(self):\n" + rambling + "        # Yoksa har"
+    out = salvage_truncated_python(orig, new)
+    import ast
+    tree = ast.parse(out)
+    cart = next(n for n in tree.body if isinstance(n, ast.ClassDef))
+    assert [m.name for m in cart.body] == ["add", "total", "apply_discount"]
+    assert "x * 2" in out and "return 0.0" in out and "def helper" in out and "import math" in out
+    assert out.count("çifti tutmalıyız") == 0  # yarım total atıldı, orijinali geldi
+    assert salvage_truncated_python(None, "def f():\n    return 1\n\ndef g(:\n") == "def f():\n    return 1\n"
+
+
+def test_repetition_guard_counts_comment_lines():
+    from ollama_client import _repetition_hit, REPEAT_LIMIT
+    counts = {}
+    line = "        # Fiyat bilgisi Product nesnesinden alınacak."
+    assert not _repetition_hit([line] * (REPEAT_LIMIT - 1) + ["x = 1"] * 10, counts)
+    assert _repetition_hit([line], counts)
+    assert not _repetition_hit(["    conn.commit()  # short"] * 5 + ["# kısa"] * 9, {})
+
+
+def test_overspecified_text_assertions():
+    from main import _overspecified_text_assertions
+    err = ("E       AssertionError: assert 'Zorunlu alan eksik' in 'Başlık boş olamaz'\n"
+           "FAILED tests/test_app.py::test_create_todo_empty_string - AssertionError\n")
+    brief = "POST /todos (json: title, zorunlu; boşsa 400)"
+    assert _overspecified_text_assertions(err, brief) == ["Zorunlu alan eksik"]
+    assert _overspecified_text_assertions(err, brief + " hata: 'Zorunlu alan eksik'") == []
+    two = err + "E       assert 0.0 == 24.3\nFAILED tests/test_app.py::test_total - assert\n"
+    assert _overspecified_text_assertions(two, brief) == []
+
+
+def test_fix_fixture_tuple_unpack(tmp_path):
+    from brain import _fix_project_conftests
+    t = tmp_path / "tests"; t.mkdir()
+    (t / "conftest.py").write_text(
+        "import pytest\nfrom inventory import Inventory\n\n@pytest.fixture\ndef inventory(tmp_path):\n"
+        "    inv = Inventory(str(tmp_path / 'x.db'))\n    yield inv\n\n"
+        "@pytest.fixture\ndef pair(tmp_path):\n    return 1, 2\n\n"
+        "@pytest.fixture(autouse=True)\ndef setup_env(inventory):\n    inv, _ = inventory\n    inv.add_item('a', 'b', 1, 1.0)\n")
+    (t / "test_inv.py").write_text(
+        "def test_a(inventory, pair):\n    inv, path = inventory\n    a, b = pair\n    assert inv and a\n"
+        "def test_b(inventory):\n    x, y = inventory\n    assert x and y\n")
+    _fix_project_conftests(tmp_path)
+    conf, test = (t / "conftest.py").read_text(), (t / "test_inv.py").read_text()
+    assert "    inv = inventory\n" in conf
+    assert "    inv = inventory\n" in test and "a, b = pair" in test   # tuple döndüren fixture'a dokunma
+    assert "x, y = inventory" in test                                 # iki hedef de kullanılıyor: tahmin yok
+
+
+def test_hint_unpack_and_none_return():
+    from error_hints import get_hints
+    assert any("ONE object" in h for h in get_hints("E       TypeError: cannot unpack non-iterable Inventory object"))
+    assert any("returned None" in h for h in get_hints("E       assert None == 0\nFAILED x"))
+
+
+def test_chat_mode_prompt_drops_pipeline_flow():
+    import coordinator_agent as c
+    base = c._SYSTEM_PROMPT_TEMPLATE.format(name="N", current_date="d", agent_list="a", project_context="")
+    p = c._chat_mode_prompt(base)
+    assert "<<PLAN>>" not in p and "##PIPELINE_START##\n[" not in p
+    assert "Never write complete multi-file codebases" not in p
+    assert "YOU are the developer" in p and "OUTPUT LANGUAGE" in p
+
+
+def test_build_test_reflection_head_tail():
+    from coordinator_agent import build_test_reflection
+    err = "HEAD-collection error\n" + "x" * 10000 + "\nTAIL 3 failed"
+    msg = build_test_reflection(err, 1, 3)
+    assert "HEAD-collection" in msg and "TAIL 3 failed" in msg and "characters elided" in msg
+    assert "1/3" in msg and len(msg) < 4500
+
+
+def test_project_code_snapshot_tests_optional(tmp_path):
+    from subagent_engine import _project_code_snapshot
+    (tmp_path / "app.py").write_text("x = 1\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_app.py").write_text("def test_x(): pass\n")
+    assert "app.py" in _project_code_snapshot(str(tmp_path)) and "test_app" not in _project_code_snapshot(str(tmp_path))
+    assert "tests/test_app.py" in _project_code_snapshot(str(tmp_path), include_tests=True)
+
+
+def test_developer_test_draft_is_stashed_and_adopted(tmp_path):
+    import brain
+    from config import get_output_dir, set_output_dir
+    prev = get_output_dir()
+    set_output_dir(str(tmp_path))
+    try:
+        brain.clear_full_file_only()
+        src = "from m import f\n\ndef test_f():\n    assert f() == 1\n"
+        ok = brain.write_output_file("tests/test_m.py", src, agent_name="dev", agent_role="developer")
+        assert ok is False and not (tmp_path / "tests/test_m.py").exists()
+        assert brain.adopt_stashed_tests(["tests/test_other.py"], str(tmp_path)) == []
+        assert brain.adopt_stashed_tests(["tests/test_m.py"], str(tmp_path)) == ["tests/test_m.py"]
+        assert (tmp_path / "tests/test_m.py").read_text() == src
+        assert brain.adopt_stashed_tests(["tests/test_m.py"], str(tmp_path)) == []
+    finally:
+        set_output_dir(prev)
+
+
+def test_prefer_self_attrs_for_fixture_names():
+    from brain import _prefer_self_attrs as fix
+    src = ("import pytest\n\n@pytest.fixture\ndef bank():\n    return 1\n\n"
+           "class TestB:\n    def setup_method(self):\n        self.bank = object()\n\n"
+           "    def test_s(self, tmp_path):\n        bank.save(tmp_path)\n\n"
+           "    def test_p(self, bank):\n        bank.save(1)\n")
+    out = fix(src, {"bank"})
+    assert "        self.bank.save(tmp_path)" in out
+    assert "        bank.save(1)" in out          # parametre olarak alınan ad korunur
+    assert fix("def test_x():\n    bank.x\n", {"bank"}) == "def test_x():\n    bank.x\n"   # sınıf yok
+
+
+def test_fix_project_conftests_uses_same_file_fixtures(tmp_path):
+    from brain import _fix_project_conftests
+    (tmp_path / "tests").mkdir()
+    t = tmp_path / "tests" / "test_a.py"
+    t.write_text("import pytest\n\n@pytest.fixture\ndef acc():\n    return 5\n\ndef test_a():\n    assert acc == 5\n")
+    assert "tests/test_a.py" in _fix_project_conftests(str(tmp_path))
+    assert "def test_a(acc):" in t.read_text()
+
+
+def test_hint_flask_g_read_before_set():
+    from error_hints import get_hints
+    err = "app.py:21: in get_db\n    return g.db\nself = <flask.ctx._AppCtxGlobals object>\nE   AttributeError: db"
+    assert any("flask.g is empty" in h for h in get_hints(err))
+    assert not any("flask.g" in h for h in get_hints("E   AttributeError: 'Cart' object has no attribute 'x'"))
+
+
+def test_same_name_test_module_elsewhere_is_removed(tmp_path):
+    import brain
+    from config import get_output_dir, set_output_dir
+    prev = get_output_dir()
+    set_output_dir(str(tmp_path))
+    try:
+        (tmp_path / "test_inv.py").write_text("def test_old():\n    assert True\n")
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg/__init__.py").write_text("")
+        (tmp_path / "pkg/test_inv.py").write_text("def test_pkg():\n    assert True\n")
+        assert brain.write_output_file("tests/test_inv.py", "def test_new():\n    assert True\n",
+                                       agent_name="qa", agent_role="qa_tester")
+        assert (tmp_path / "tests/test_inv.py").exists()
+        assert not (tmp_path / "test_inv.py").exists()          # bayat, paket dışı kopya silindi
+        assert (tmp_path / "pkg/test_inv.py").exists()          # paket içindeki çakışmaz, kalır
+    finally:
+        set_output_dir(prev)
+
+
+def test_hint_argparse_unrecognized_values():
+    from error_hints import get_hints
+    err = "usage: python -m pytest [-h] {add,list}\npython -m pytest: error: unrecognized arguments: Test notu\nE   SystemExit: 2"
+    hs = get_hints(err)
+    assert "nargs='*'" in hs[0]
+    assert not any("nargs='*'" in h for h in get_hints("error: unrecognized arguments: -q tests/\nE   SystemExit: 2"))
+
+
+def test_rename_unknown_fixture_param_to_unique_close_fixture():
+    from brain import _rename_unknown_fixture_params as fix
+    src = ("def test_a(sample_csv):\n    rows = load(sample_csv)\n    assert rows\n\n"
+           "def test_b(tmp_path, client):\n    assert client\n\n"
+           "def test_c(sample_csv_path):\n    assert sample_csv_path\n")
+    out = fix(src, {"sample_csv_path"})
+    assert "def test_a(sample_csv_path):\n    rows = load(sample_csv_path)" in out
+    assert "def test_b(tmp_path, client):" in out            # eklenti/yerleşik fixture'a dokunma
+    assert fix(src, {"sample_csv_path", "sample_csv_file"}) == src   # belirsiz: iki aday
+    assert fix("def test_a(x):\n    assert x\n", {"sample_csv_path"}) == "def test_a(x):\n    assert x\n"
+
+
+def test_hint_main_takes_no_args():
+    from error_hints import get_hints
+    err = ">           main(str(csv_file))\nE           TypeError: main() takes 0 positional arguments but 1 was given"
+    assert any("def main(argv=None)" in h for h in get_hints(err))
+    assert not any("def main(argv=None)" in h for h in get_hints("TypeError: add() takes 0 positional arguments but 1 was given"))
+
+
+def test_documentation_writer_cannot_overwrite_code(tmp_path):
+    import brain
+    from config import get_output_dir, set_output_dir
+    prev = get_output_dir()
+    set_output_dir(str(tmp_path))
+    try:
+        (tmp_path / "inventory.py").write_text("class Inventory:\n    pass\n")
+        ok = brain.write_output_file("inventory.py", "from inventory import Inventory\ninv = Inventory()\n",
+                                     agent_name="docs", agent_role="documentation_writer")
+        assert ok is False and "class Inventory" in (tmp_path / "inventory.py").read_text()
+        assert not brain.write_output_file("requirements.txt", "x\n", agent_name="docs", agent_role="documentation_writer")
+        assert brain.write_output_file("README.md", "# Envanter\n", agent_name="docs", agent_role="documentation_writer")
+        assert brain.write_output_file("docs/USAGE.md", "kullanım\n", agent_name="docs", agent_role="documentation_writer")
+    finally:
+        set_output_dir(prev)
+
+
+def test_two_files_in_one_fence_are_split():
+    from code_parser import extract_code_blocks
+    text = ("```python\n# FILE: cache.py\nclass C:\n    pass\n\n\n# FILE: tests/test_cache.py\nimport pytest\n"
+            "from cache import C\n\ndef test_c():\n    assert C()\n```\n")
+    bl = extract_code_blocks(text)
+    assert [b["filename"] for b in bl] == ["cache.py", "tests/test_cache.py"]
+    assert "import pytest" not in bl[0]["content"] and bl[1]["content"].startswith("import pytest")
+    one = extract_code_blocks("```python\n# FILE: a.py\nx = 1  # FILE: not a header\n```\n")
+    assert [b["filename"] for b in one] == ["a.py"]
+
+
+def test_setup_method_with_fixture_becomes_autouse(tmp_path):
+    from brain import _fix_project_conftests
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "notes.py").write_text("def load(p):\n    return []\n")
+    (tmp_path / "tests/test_notes.py").write_text(
+        "from notes import load\n\nclass TestMain:\n    def setup_method(self, tmp_path):\n"
+        "        self.path = tmp_path / 'n.json'\n\n    def test_load(self):\n        assert load(self.path) == []\n\n"
+        "class TestPlain:\n    def setup_method(self, method):\n        self.x = 1\n\n    def test_x(self):\n        assert self.x == 1\n")
+    _fix_project_conftests(tmp_path)
+    src = (tmp_path / "tests/test_notes.py").read_text()
+    assert "@pytest.fixture(autouse=True)\n    def _autouse_setup(self, tmp_path):" in src and src.startswith("import pytest")
+    assert "def setup_method(self, method):" in src      # fixture istemeyen pytest kancası korunur
+    import subprocess, sys
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"], cwd=tmp_path,
+                       capture_output=True, text=True, env={**__import__("os").environ, "PYTHONPATH": str(tmp_path)})
+    assert "2 passed" in r.stdout, r.stdout
+
+
+def test_underscore_test_files_are_discovered(tmp_path):
+    import test_runner
+    from permission_manager import permission_manager
+    from unittest.mock import patch
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/__init__.py").write_text("")
+    (tmp_path / "pkg/calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/calc_test.py").write_text("from pkg.calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n")
+    with patch.object(permission_manager, "check_permission", lambda *a, **k: True):
+        res = test_runner.run_code_verification_tests(str(tmp_path))
+    assert res.get("error") and not res.get("no_tests")

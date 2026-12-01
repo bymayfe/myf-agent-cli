@@ -21,9 +21,11 @@ except ImportError:
 
 _HERE = Path(__file__).parent
 _SYSTEM_ROOT = _HERE.parent
-_PROVIDERS_PATH = _SYSTEM_ROOT / "llm" / "providers_config.json" if (_SYSTEM_ROOT / "llm" / "providers_config.json").exists() else _SYSTEM_ROOT / "providers_config.json"
-PROJECTS_BASE_DIR = _SYSTEM_ROOT / "projects"
-PROJECTS_BASE_DIR.mkdir(exist_ok=True)
+_PROVIDERS_PATH = (Path(os.environ["MYF_PROVIDERS_FILE"]) if os.environ.get("MYF_PROVIDERS_FILE")
+                   else _SYSTEM_ROOT / "llm" / "providers_config.json" if (_SYSTEM_ROOT / "llm" / "providers_config.json").exists() else _SYSTEM_ROOT / "providers_config.json")
+# MYF_PROJECTS_DIR: testler/özel kurulumlar için proje kök dizini override (testler gerçek projects/'i kirletmesin)
+PROJECTS_BASE_DIR = Path(os.environ["MYF_PROJECTS_DIR"]).expanduser() if os.environ.get("MYF_PROJECTS_DIR") else _SYSTEM_ROOT / "projects"
+PROJECTS_BASE_DIR.mkdir(parents=True, exist_ok=True)
 
 # ─────────────────────────────────────────────
 # Pipeline Model Sabitleri
@@ -96,6 +98,13 @@ def set_output_dir(target_name_or_path: str) -> str:
         final_path = PROJECTS_BASE_DIR / safe_name
 
     _CURRENT_OUTPUT_DIR = str(final_path.resolve())
+    # Kayitli proje izinlerini (yalnizca grant listeleri) yeniden yukle.
+    # Lazy import: permission_manager config'i import ediyor (dongusel bagimlilik).
+    try:
+        from permission_manager import permission_manager
+        permission_manager.load_project_policy()
+    except Exception:
+        pass
     return _CURRENT_OUTPUT_DIR
 
 
@@ -212,10 +221,96 @@ def list_providers() -> list[dict]:
     return result
 
 
+def llama_models_dirs() -> list[Path]:
+    """llama-server GGUF model klasörleri (LLAMA_MODELS_DIR > proje içi > kardeş klasör)."""
+    cands = []
+    env_dir = os.environ.get("LLAMA_MODELS_DIR")
+    if env_dir:
+        cands.append(Path(env_dir).expanduser())
+    repo_root = _SYSTEM_ROOT.parent
+    cands += [repo_root / "llama_server" / "models", repo_root.parent / "llama_server" / "models"]
+    seen, out = set(), []
+    for d in cands:
+        try:
+            r = d.resolve()
+        except OSError:
+            continue
+        if r.is_dir() and r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def discover_provider_models(provider_name: str = None, timeout: float = 1.5) -> list[str]:
+    """
+    Yerel sağlayıcıda GERÇEKTEN kurulu modelleri canlı keşfeder.
+      - ollama    : GET /api/tags
+      - llama_cpp : models klasöründeki *.gguf + çalışan sunucunun /v1/models'i
+      - lm_studio : GET /v1/models
+    Bulut sağlayıcılar ve ulaşılamayan sunucular için [] döner.
+    """
+    import urllib.request
+    name = provider_name or get_active_provider_name()
+    try:
+        cfg = get_provider_config(name)
+    except Exception:
+        return []
+    api_base = (cfg.get("api_base") or "").rstrip("/")
+
+    def _get_json(url: str) -> dict:
+        req = urllib.request.Request(url, headers={"User-Agent": "CLI_Project"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    found: list[str] = []
+    try:
+        if name == "ollama":
+            base = api_base[:-3] if api_base.endswith("/v1") else api_base
+            for m in _get_json(f"{base}/api/tags").get("models", []):
+                n = m.get("name") or m.get("model")
+                if n:
+                    found.append(n)
+        elif name == "llama_cpp":
+            for d in llama_models_dirs():
+                for f in sorted(d.rglob("*.gguf")):
+                    # Çok parçalı modellerde yalnızca ilk parça; projektör (mmproj) dosyalarını atla
+                    if "-0000" in f.name and "-00001-of-" not in f.name:
+                        continue
+                    if f.name.lower().startswith("mmproj"):
+                        continue
+                    found.append(f.stem)
+            try:
+                for m in _get_json(f"{api_base}/models").get("data", []):
+                    stem = Path(m.get("id", "")).name.removesuffix(".gguf")
+                    if stem:
+                        found.append(stem)
+            except Exception:
+                pass  # sunucu kapalı olabilir; dosya listesi yeterli
+        elif name == "lm_studio":
+            for m in _get_json(f"{api_base}/models").get("data", []):
+                if m.get("id"):
+                    found.append(m["id"])
+    except Exception as exc:
+        import logging
+        logging.getLogger("config").info("Model keşfi başarısız (%s): %s", name, exc)
+        return []
+    return list(dict.fromkeys(found))  # sırayı koruyarak tekilleştir
+
+
+_LOCAL_PROVIDERS = {"ollama", "llama_cpp", "lm_studio"}
+
+
 def list_provider_models(provider_name: str = None) -> list[str]:
-    """Sağlayıcıya kayıtlı model listesini döndürür."""
+    """
+    Sağlayıcının model listesi. Yerel sağlayıcılarda kurulu modeller canlı keşfedilir;
+    keşif boş dönerse (sunucu kapalı vb.) config'e kayıtlı listeye düşülür.
+    """
     data = load_providers()
     name = provider_name or get_active_provider_name()
+    if name in _LOCAL_PROVIDERS:
+        live = discover_provider_models(name)
+        if live:
+            return live
     p_data = data.get("providers", {}).get(name, {})
     # "default" gibi meta key'leri filtrele
     _SKIP = {"default"}
@@ -235,6 +330,8 @@ def add_provider_model(provider_name: str, model_name: str, context_window: int 
 
     # Web UI data/providers_config.json dosyasını da senkronize et (varsa)
     web_providers_path = _SYSTEM_ROOT.parent / "web_ui" / "data" / "providers_config.json"
+    if os.environ.get("MYF_PROVIDERS_FILE"):
+        web_providers_path = Path(os.environ["MYF_PROVIDERS_FILE"]).with_name("web_providers_config.json")
     if web_providers_path.exists():
         try:
             with open(web_providers_path, "r", encoding="utf-8") as wf:

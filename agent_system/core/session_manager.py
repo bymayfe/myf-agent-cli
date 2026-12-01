@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 from config import PROJECTS_BASE_DIR, set_output_dir
 
+# Oturum "boş mu" kararında kullanıcı dosyası sayılmayan sistem dosyaları
+_BOOKKEEPING_FILES = {"session.json", ".agent_brain.md", "CHANGELOG.md", "ajan_sohbet_gunlugu.txt", "AUDIT_LOG.md"}
+
 
 def _slugify(text: str, max_len: int = 30) -> str:
     """Türkçe karakterleri dönüştür ve klasör dostu slug üret."""
@@ -135,7 +138,7 @@ class Session:
             files = [
                 f for f in self.project_dir.rglob("*")
                 if f.is_file() and not f.name.startswith(".") and ".myfcli" not in f.parts
-                and f.name not in {"session.json", ".agent_brain.md", "CHANGELOG.md", "ajan_sohbet_gunlugu.txt"}
+                and f.name not in _BOOKKEEPING_FILES
             ]
             if len(files) > 0:
                 return False
@@ -313,8 +316,32 @@ class SessionManager:
 
     def __init__(self):
         PROJECTS_BASE_DIR.mkdir(parents=True, exist_ok=True)
+        self._sweep_stale_empty_sessions()
         self.current_session: Session = Session(title="Yeni Oturum", slug="yeni_proje")
         self._external_registry_path = PROJECTS_BASE_DIR / ".external_sessions.json"
+
+    @staticmethod
+    def _sweep_stale_empty_sessions() -> int:
+        """Açılışta önceki çalıştırmalardan kalmış BOŞ otomatik oturum klasörlerini sil
+        (ör. 20261126_214938_yeni_proje). Çökme/kill sonrası cleanup_on_exit çalışmadığında birikirler.
+        Yalnızca adı zaman damgası + 'yeni_proje' olan ve içinde kullanıcı dosyası olmayan klasörler silinir."""
+        import re as _re
+        removed = 0
+        for d in PROJECTS_BASE_DIR.iterdir():
+            if not d.is_dir() or not _re.fullmatch(r"\d{8}_\d{6}_yeni_proje", d.name):
+                continue
+            try:
+                has_user_file = any(
+                    f.is_file() and not f.name.startswith(".") and ".myfcli" not in f.parts
+                    and f.name not in _BOOKKEEPING_FILES
+                    for f in d.rglob("*")
+                )
+                if not has_user_file:
+                    shutil.rmtree(d)
+                    removed += 1
+            except Exception as exc:
+                logging.getLogger("session_manager").warning("Boş oturum klasörü silinemedi %s: %s", d, exc)
+        return removed
 
     def register_external_session(self, p: Path):
         """Projeler dizini dışındaki özel konumları kaydeder."""
@@ -333,6 +360,78 @@ class SessionManager:
                 self._external_registry_path.write_text(json.dumps(ext_sessions, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
+
+    @property
+    def _deleted_registry_path(self) -> Path:
+        return PROJECTS_BASE_DIR / ".deleted_sessions.json"
+
+    def _remember_deleted(self, p: Path) -> None:
+        try:
+            reg = self._deleted_registry_path
+            items = json.loads(reg.read_text(encoding="utf-8")) if reg.exists() else []
+            s = str(Path(p).resolve())
+            if s not in items:
+                items.append(s)
+            reg.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logging.getLogger("session_manager").warning("Silinen oturum kaydı yazılamadı: %s", exc)
+
+    def list_orphaned_projects(self) -> list[dict[str, Any]]:
+        """/resume'dan sohbeti silinmiş (d1) ama dosyaları diskte duran proje klasörleri.
+        Yalnızca içinde hâlâ .deleted_session işareti olan klasörler döner (sonradan yeniden
+        kullanılan klasöre dokunulmaz)."""
+        cands: list[Path] = []
+        try:
+            cands += [d for d in PROJECTS_BASE_DIR.iterdir() if d.is_dir()]
+        except Exception:
+            pass
+        try:
+            reg = self._deleted_registry_path
+            if reg.exists():
+                cands += [Path(x) for x in json.loads(reg.read_text(encoding="utf-8"))]
+        except Exception:
+            pass
+        current = None
+        try:
+            current = self.current_session.project_dir.resolve()
+        except Exception:
+            pass
+        out, seen = [], set()
+        for d in cands:
+            try:
+                r = d.resolve()
+            except Exception:
+                continue
+            if r in seen or not r.is_dir() or not (r / ".deleted_session").exists() or r == current:
+                continue
+            seen.add(r)
+            files = [f for f in r.rglob("*") if f.is_file() and ".venv" not in f.parts and "node_modules" not in f.parts]
+            size = sum(f.stat().st_size for f in files if f.exists())
+            out.append({"path": r, "name": r.name, "files": len(files), "size": size})
+        return out
+
+    @staticmethod
+    def _is_safe_to_rmtree(p: Path) -> bool:
+        p = p.resolve()
+        home = Path.home().resolve()
+        forbidden = {Path("/").resolve(), home, home / "Desktop", home / "Documents",
+                     PROJECTS_BASE_DIR.resolve(), Path(__file__).resolve().parents[2]}
+        return p not in forbidden and len(p.parts) > 3 and not any(p == f or f.is_relative_to(p) for f in forbidden)
+
+    def purge_orphaned_project(self, p: Path) -> bool:
+        """Silinmiş oturumun klasörünü diskten tamamen sil (işaret + güvenlik kontrolüyle)."""
+        p = Path(p).resolve()
+        if not (p / ".deleted_session").exists() or not self._is_safe_to_rmtree(p):
+            return False
+        shutil.rmtree(p)
+        try:
+            reg = self._deleted_registry_path
+            if reg.exists():
+                items = [x for x in json.loads(reg.read_text(encoding="utf-8")) if Path(x).resolve() != p]
+                reg.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        return True
 
     def unregister_external_session(self, p: Path | str) -> bool:
         """Harici oturum kaydını listeden kaldırır."""
@@ -618,6 +717,8 @@ class SessionManager:
 
                     # Tekrar listede görünmemesi için işaretle
                     (p / ".deleted_session").touch()
+                    # Dosyaları kalan silinmiş oturumu hatırla (/temizle sonradan bulabilsin; projects/ dışındakiler dahil)
+                    self._remember_deleted(p)
 
                     # Eger klasorde baska hicbir dosya yoksa klasoru kaldir
                     remaining = [f for f in p.iterdir() if f.is_file() and not f.name.startswith(".")]

@@ -99,6 +99,7 @@ _SPECIAL_FILES: frozenset[str] = frozenset({
     "Gemfile", "Rakefile",
     "Pipfile",
     "Vagrantfile",
+    "go.mod", "go.work", ".nvmrc",   # go.sum bilerek yok: model hash uydurur, go kendisi üretir
 })
 
 # Dosya adı OLAMAYACAK bilinen API namespace / token listesi
@@ -187,6 +188,16 @@ class UniversalCodeParser:
         return cleaned
 
     @classmethod
+    def _normalize_fence_name(cls, raw: str) -> str:
+        """Fence bilgisindeki yorum işaretlerini ve 'FILE:' etiketini temizler
+        (örn. '# FILE: a/b.py' -> 'a/b.py', '// File: x.ts' -> 'x.ts')."""
+        s = raw.strip()
+        s = re.sub(r"^(?:#|//|--|/\*|<!--|;|%)+\s*", "", s)
+        s = re.sub(r"^(?:file|filename|filepath|path|dosya)\s*:\s*", "", s, flags=re.I)
+        s = re.sub(r"\s*(?:\*/|-->)\s*$", "", s)
+        return s.strip()
+
+    @classmethod
     def _parse_fence_tag(cls, fence_str: str) -> tuple[str, Optional[str]]:
         """
         Fence başlığını (örn. 'python:src/main.py', 'python path="src/utils.py"', 'typescript')
@@ -200,7 +211,7 @@ class UniversalCodeParser:
         if ":" in fence_str:
             parts = fence_str.split(":", 1)
             lang = parts[0].strip().lower()
-            fname_cand = parts[1].strip()
+            fname_cand = cls._normalize_fence_name(parts[1])
             fname = cls._sanitize_path(fname_cand)
             if fname and cls._is_valid_filename(fname):
                 return lang, fname
@@ -241,6 +252,7 @@ class UniversalCodeParser:
                 cleaned_doc = "\n".join(lines[1:]).strip()
                 return [{"lang": "markdown", "filename": top_fname, "content": cleaned_doc}]
 
+        text = _close_unterminated_fences(text)
         pattern = r"```([^\n]*)\n(.*?)```"
         blocks = []
         for m in re.finditer(pattern, text, re.DOTALL):
@@ -259,6 +271,8 @@ class UniversalCodeParser:
             if filename and not cls._is_valid_filename(filename):
                 filename = None
 
+            if filename and filename.endswith(".py"):
+                cleaned_content = _cut_leaked_findings(cleaned_content)
             blocks.append({"lang": lang, "filename": filename, "content": cleaned_content})
         return blocks
 
@@ -275,6 +289,10 @@ class UniversalCodeParser:
           - Whitelist dışı uzantılar: "session", "now", tek rakam vb.
         """
         if not name or len(name) < 2:
+            return False
+
+        # Boşluk, '#' veya dosya adı için geçersiz karakter içeren yollar reddedilir
+        if re.search(r'[\s#<>:"|?*]', name):
             return False
 
         # Özel dosyalar (Dockerfile, .env vb.) her zaman geçerli
@@ -458,9 +476,135 @@ class UniversalCodeParser:
         return chosen_name, cleaned_content
 
 
+_FENCE_LINE = re.compile(r"^[ \t]*```(.*)$")
+_FINDINGS_HEAD = re.compile(r"^#{1,3}\s*(?:Bulgular|Findings|Notlar|Notes)\b.*$", re.M | re.I)
+
+
+def _close_unterminated_fences(text: str) -> str:
+    """Kapanış çitinde dil etiketi olmaz: blok içindeyken ```python gibi etiketli bir çit görülürse
+    önceki blok kapatılmamıştır (test17: QA conftest bloğunu kapatmadan ```python ile yeni blok açtı;
+    regex ```'yi kapanış sayıp Bulgular'ı conftest'e yazdı ve test_app.py'yi kaybetti). Örtük kapanış ekler."""
+    if "```" not in (text or ""):
+        return text
+    out, inside = [], False
+    for line in text.split("\n"):
+        m = _FENCE_LINE.match(line)
+        if m:
+            tag = m.group(1).strip()
+            if inside and tag and re.match(r"^[A-Za-z][\w+#.-]*(?:\s|$)", tag):
+                out.append("```")          # örtük kapanış; bu satır yeni bloğu açar
+                out.append(line)
+                continue
+            inside = not inside
+        out.append(line)
+    return "\n".join(out)
+
+
+def _cut_leaked_findings(content: str) -> str:
+    """.py bloğuna kaçmış '## Bulgular' bölümünü keser; yalnızca kesilmiş hali parse edilebiliyorsa."""
+    import ast
+    m = _FINDINGS_HEAD.search(content or "")
+    if not m:
+        return content
+    try:
+        ast.parse(content)
+        return content
+    except SyntaxError:
+        pass
+    cut = content[:m.start()].rstrip() + "\n"
+    try:
+        ast.parse(cut)
+    except SyntaxError:
+        return content
+    return cut
+
+
+_BARE_HEADER = re.compile(r"^[ \t]*(?:#|//|--)[ \t]*FILE:[ \t]*(\S+?)[ \t]*$", re.M)
+_SECTION_END = re.compile(r"^(?:##[ \t]+\S|```)", re.M)
+
+
+def _extract_bare_file_sections(text: str) -> list[dict]:
+    """
+    Kod çiti (```) OLMADAN yazılmış dosyalar: küçük modeller bazen
+        # FILE: tests/test_app.py
+        import pytest ...
+    biçiminde düz metin üretir. Başlıktan sonraki satırlar bir sonraki FILE başlığına,
+    bir Markdown '## Başlık' satırına (ör. '## Bulgular') ya da metnin sonuna kadar dosya içeriğidir.
+    """
+    heads = list(_BARE_HEADER.finditer(text))
+    out = []
+    for i, m in enumerate(heads):
+        name = UniversalCodeParser._normalize_fence_name(m.group(1))
+        if not UniversalCodeParser._is_valid_filename(name):
+            continue
+        start = m.end() + 1
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        stop = _SECTION_END.search(text, start, end)
+        body = text[start:stop.start() if stop else end].strip("\n")
+        if body.strip():
+            out.append({"filename": name, "content": body.rstrip() + "\n",
+                        "language": Path(name).suffix.lstrip("."), "source": "bare_header"})
+    return out
+
+
+_INNER_HEADER = re.compile(r"^(?:#|//)[ \t]*FILE:[ \t]*(\S+?)[ \t]*$", re.M)
+
+
+def _split_embedded_files(blocks: list[dict]) -> list[dict]:
+    """Model iki dosyayı tek çite koyup arada çiti kapatmayı unutursa (m3b7 lrucache: cache.py bloğunun
+    ortasında `# FILE: tests/test_cache.py`), test kodu cache.py'ye yazılıyor, test dosyası hiç oluşmuyordu.
+    Sütun 0'daki, bloğun kendi adından farklı geçerli bir `# FILE:` satırında blok bölünür."""
+    out = []
+    for b in blocks:
+        content, name = b.get("content") or "", b.get("filename")
+        cuts = []
+        for m in _INNER_HEADER.finditer(content):
+            if m.start() == 0 or content[:m.start()].strip() == "":
+                continue   # bloğun kendi başlığı
+            nm = UniversalCodeParser._normalize_fence_name(m.group(1))
+            if nm and nm != name and UniversalCodeParser._is_valid_filename(nm):
+                cuts.append((m, nm))
+        if not name or not cuts:
+            out.append(b)
+            continue
+        first = content[:cuts[0][0].start()].rstrip() + "\n"
+        parts = [dict(b, content=first)]
+        parts[0].pop("truncated", None)
+        for i, (m, nm) in enumerate(cuts):
+            end = cuts[i + 1][0].start() if i + 1 < len(cuts) else len(content)
+            body = content[m.end():end].strip("\n")
+            if body.strip():
+                parts.append({**{k: v for k, v in b.items() if k not in ("filename", "content", "language", "truncated")},
+                              "filename": nm, "content": body.rstrip() + "\n",
+                              "language": Path(nm).suffix.lstrip(".")})
+        if b.get("truncated"):
+            parts[-1]["truncated"] = True
+        out.extend(parts)
+    return out
+
+
 def extract_code_blocks(text: str) -> list[dict]:
-    """Evrensel ayrıştırıcı köprüsü (Geriye dönük tam uyumlu fonksiyon)."""
-    return UniversalCodeParser.extract_blocks(text)
+    """Evrensel ayrıştırıcı köprüsü (Geriye dönük tam uyumlu fonksiyon).
+    Çitli blok bulunamazsa çitsiz '# FILE:' bölümlerine düşer."""
+    if _ends_inside_fence(text or ""):
+        # Yanıt kod bloğunun içinde bitti (token sınırı / tekrar döngüsü kesmesi): bloğu kapatıp al,
+        # son bloğu 'truncated' işaretle (yazım yolu kesik dosyayı tam dosya saymaz)
+        blocks = UniversalCodeParser.extract_blocks(text.rstrip("\n") + "\n```")
+        if blocks:
+            blocks[-1]["truncated"] = True
+            return _split_embedded_files(blocks)
+    blocks = UniversalCodeParser.extract_blocks(text)
+    if blocks:
+        return _split_embedded_files(blocks)
+    return _extract_bare_file_sections(text or "")
+
+
+def _ends_inside_fence(text: str) -> bool:
+    """Metin açık bir kod çitinin içinde mi bitiyor? (örtük kapanışlar uygulandıktan sonra tek sayıda çit)"""
+    if "```" not in text:
+        return False
+    n = sum(1 for line in _close_unterminated_fences(text).split("\n") if _FENCE_LINE.match(line))
+    return n % 2 == 1
 
 
 def extract_planned_files_from_architecture(arch_text: str) -> list[str]:

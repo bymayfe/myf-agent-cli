@@ -11,6 +11,13 @@ SINIRLAMA VE ÇALIŞMA PRENSİBİ:
   `check_initial_dirty()` çağrılarak kullanıcıya bir defaya mahsus açık uyarı verilir:
   "[GIT-GUARD] Pipeline başlamadan önce commit edilmemiş değişiklikler tespit edildi, 
    bunlar da otomatik checkpoint'lere dahil olacak."
+
+GÖLGE (SHADOW) DEPO:
+  Checkpoint'ler projenin kendi .git'ine veya proje bir üst repo içindeyse o
+  repoya ASLA yazılmaz. Ayrı bir depo kullanılır:
+      <proje>/.myfcli/shadow.git   (--git-dir)   +   <proje>   (--work-tree)
+  Böylece kullanıcının/sistemin git geçmişi [AUTO-CHECKPOINT] commit'leriyle
+  kirlenmez ve rollback yalnızca proje klasörünü etkiler.
 """
 
 from __future__ import annotations
@@ -36,15 +43,32 @@ class GitGuard:
       - Initial Dirty Detection: Pipeline öncesi kirli çalışma dizinini tespit edip uyarır.
     """
 
+    # Gölge depoya hiç girmeyecek yollar (projenin .gitignore'una ek olarak)
+    _DEFAULT_EXCLUDES = (
+        ".myfcli/", ".git/", ".venv/", "venv/", "node_modules/", "__pycache__/",
+        "*.pyc", ".next/", ".pytest_cache/", ".mypy_cache/",
+    )
+
     def __init__(self, project_dir: Optional[str | Path] = None, timeout: float = 10.0):
         self.project_dir = Path(project_dir or get_output_dir()).resolve()
+        self.shadow_dir = self.project_dir / ".myfcli" / "shadow.git"
         self.timeout = timeout
 
     def _run_git(self, args: list[str]) -> subprocess.CompletedProcess[str]:
-        """Git komutunu timeout korumasıyla güvenli çalıştırır."""
+        """Git komutunu gölge depoya karşı, timeout korumasıyla güvenli çalıştırır."""
+        cmd = [
+            "git",
+            f"--git-dir={self.shadow_dir}",
+            f"--work-tree={self.project_dir}",
+            # Kullanıcının global hook / imza / kimlik ayarlarından bağımsız çalış
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "commit.gpgsign=false",
+            "-c", "user.name=AgentSystem",
+            "-c", "user.email=agents@local",
+        ] + args
         try:
             return subprocess.run(
-                ["git"] + args,
+                cmd,
                 cwd=str(self.project_dir),
                 capture_output=True,
                 text=True,
@@ -53,32 +77,37 @@ class GitGuard:
             )
         except subprocess.TimeoutExpired:
             logger.error("[GIT-GUARD] Git komutu zaman aşımına uğradı (timeout=%ds): git %s", self.timeout, " ".join(args))
-            return subprocess.CompletedProcess(args=["git"] + args, returncode=124, stdout="", stderr="TimeoutExpired")
+            return subprocess.CompletedProcess(args=cmd, returncode=124, stdout="", stderr="TimeoutExpired")
         except FileNotFoundError:
             logger.warning("[GIT-GUARD] Sistemde 'git' komutu bulunamadı.")
-            return subprocess.CompletedProcess(args=["git"] + args, returncode=127, stdout="", stderr="git not found")
+            return subprocess.CompletedProcess(args=cmd, returncode=127, stdout="", stderr="git not found")
         except Exception as exc:
             logger.error("[GIT-GUARD] Git çalıştırma hatası: %s", exc)
-            return subprocess.CompletedProcess(args=["git"] + args, returncode=1, stdout="", stderr=str(exc))
+            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr=str(exc))
 
     def is_git_repo(self) -> bool:
-        """Hedef dizinin bir git deposu olup olmadığını kontrol eder."""
-        if (self.project_dir / ".git").exists():
-            return True
-        res = self._run_git(["rev-parse", "--is-inside-work-tree"])
-        return res.returncode == 0 and res.stdout.strip() == "true"
+        """Projenin gölge checkpoint deposu var mı? (Üst/projenin kendi reposuna bakılmaz.)"""
+        return (self.shadow_dir / "HEAD").is_file()
 
     def init_repo(self) -> bool:
-        """Hedef dizinde git deposu yoksa başlatır ve kullanıcı bilgilerini ayarlar."""
+        """Gölge depoyu oluşturur; .myfcli'yi dış repolardan gizler."""
         if self.is_git_repo():
             return True
         self.project_dir.mkdir(parents=True, exist_ok=True)
-        res = self._run_git(["init"])
-        if res.returncode == 0:
-            self._run_git(["config", "user.name", "AgentSystem"])
-            self._run_git(["config", "user.email", "agents@local"])
-            return True
-        return False
+        myfcli = self.shadow_dir.parent
+        myfcli.mkdir(parents=True, exist_ok=True)
+        # .myfcli/ (gölge depo dahil) hiçbir üst/kullanıcı reposunda görünmesin
+        gi = myfcli / ".gitignore"
+        if not gi.exists():
+            gi.write_text("*\n", encoding="utf-8")
+        res = self._run_git(["init", "-q"])
+        if res.returncode != 0:
+            logger.warning("[GIT-GUARD] Gölge depo oluşturulamadı: %s", res.stderr.strip())
+            return False
+        exclude = self.shadow_dir / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("\n".join(self._DEFAULT_EXCLUDES) + "\n", encoding="utf-8")
+        return True
 
     def is_dirty(self) -> bool:
         """Working tree'de commit edilmemiş staged/unstaged değişiklik var mı?"""

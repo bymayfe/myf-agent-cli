@@ -10,7 +10,10 @@ diff_engine.py — Cerrahi Kod Düzenleme ve SEARCH/REPLACE Motoru
 """
 
 import re
+import ast
+import json
 import difflib
+import textwrap
 import logging
 from pathlib import Path
 from typing import Tuple, List, Optional
@@ -21,6 +24,25 @@ SEARCH_REPLACE_PATTERN = re.compile(
     r"<<<<<<<\s*SEARCH\s*\n(.*?)\n=======\s*\n(.*?)\n>>>>>>>\s*REPLACE",
     re.DOTALL
 )
+
+
+# Fuzzy eşleşme eşikleri
+FUZZY_MIN_RATIO = 0.85   # bunun altı ASLA uygulanmaz (çağıran tam dosya yeniden yazımına düşer)
+FUZZY_AUTO_RATIO = 0.90  # >= bu değer: uygula + audit log; [MIN, AUTO) arası: uygula + audit log (sentaks koruması şart)
+
+
+def classify_edit_failure(msg: str) -> Tuple[str, Optional[float]]:
+    """
+    apply_surgical_edit başarısızlık mesajını (reason, en_yüksek_benzerlik_oranı) çiftine çevirir.
+    reason: syntax_guard | patch_ambiguous | patch_not_found. Oran yüzde (0-100) ya da None.
+    """
+    ratios = [float(r) for r in re.findall(r"En yüksek benzerlik: %(\d+(?:\.\d+)?)", msg or "")]
+    best = max(ratios) if ratios else None
+    if "sentaks hatası" in (msg or "") and "reddedildi" in msg:
+        return "syntax_guard", best
+    if "Belirsiz eşleşme" in msg or "Bağlam uyuşmazlığı" in msg:
+        return "patch_ambiguous", best
+    return "patch_not_found", best
 
 
 def has_diff_blocks(text: str) -> bool:
@@ -210,13 +232,13 @@ def apply_search_replace_block(
             ratio = matcher.ratio()
             if ratio > max_observed_ratio:
                 max_observed_ratio = ratio
-            if ratio >= 0.70:
+            if ratio >= FUZZY_MIN_RATIO:
                 candidate_matches.append((i, ratio))
                 if ratio > best_ratio:
                     best_ratio = ratio
                     best_start = i
 
-    if best_start == -1 or best_ratio < 0.70:
+    if best_start == -1 or best_ratio < FUZZY_MIN_RATIO:
         return original_text, False, f"SEARCH bloğu bulunamadı (En yüksek benzerlik: %{max_observed_ratio * 100:.1f})."
 
     # KRİTİK GÜVENLİK: Skor ne olursa olsun (%99 dahil), adayın bağlam doğrulaması ve belirsizlik kontrolü ÖNCE yapılır
@@ -237,7 +259,9 @@ def apply_search_replace_block(
             )
 
     end_idx = best_start + s_len
-    replace_lines = replace_chunk.splitlines()
+    replace_lines = _reindent_replace(
+        search_chunk.splitlines(), orig_lines[best_start:end_idx], replace_chunk.splitlines()
+    )
     new_lines = orig_lines[:best_start] + replace_lines + orig_lines[end_idx:]
     newline_char = "\r\n" if "\r\n" in original_text else "\n"
     new_text = newline_char.join(new_lines)
@@ -248,29 +272,63 @@ def apply_search_replace_block(
     if best_ratio >= 0.999:
         return new_text, True, "Tam satır eşleşmesi ile güncellendi."
 
-    # %90 - %99 -> Uygula ama uyar ve audit log'a kaydet
-    if best_ratio >= 0.90:
-        _record_fuzzy_audit(file_path, line_no, best_ratio)
-        return new_text, True, f"Fuzzy eşleşme (%{best_ratio * 100:.1f}) ile uygulandı. [FUZZY-APPLIED]"
+    # FUZZY_MIN_RATIO - %100 -> Uygula ama uyar ve audit log'a kaydet
+    # (< FUZZY_MIN_RATIO yukarıda zaten reddedildi; sentaks koruması apply_surgical_edit'te)
+    _record_fuzzy_audit(file_path, line_no, best_ratio)
+    return new_text, True, f"Fuzzy eşleşme (%{best_ratio * 100:.1f}) ile uygulandı. [FUZZY-APPLIED]"
 
-    # %70 - %89 -> Otomatik uygulama, permission_manager ile onay kontrolü yap
-    allowed = False
+
+def _first_indent(lines: List[str]) -> Optional[str]:
+    for ln in lines:
+        if ln.strip():
+            return ln[:len(ln) - len(ln.lstrip())]
+    return None
+
+
+def _reindent_replace(search_lines: List[str], matched_lines: List[str], replace_lines: List[str]) -> List[str]:
+    """SEARCH bloğunun girintisi eşleşen gerçek bölgeden farklıysa REPLACE satırlarını aynı farkla kaydırır."""
+    s_ind = _first_indent(search_lines)
+    o_ind = _first_indent(matched_lines)
+    if s_ind is None or o_ind is None or s_ind == o_ind:
+        return replace_lines
+    if o_ind.startswith(s_ind):
+        add = o_ind[len(s_ind):]
+        return [(add + ln) if ln.strip() else ln for ln in replace_lines]
+    if s_ind.startswith(o_ind):
+        cut = s_ind[len(o_ind):]
+        return [ln[len(cut):] if ln.startswith(cut) else ln for ln in replace_lines]
+    return replace_lines
+
+
+def _syntax_error(text: str, file_path: Optional[str]) -> Optional[str]:
+    """.py / .json için sentaks hatası mesajı döner; geçerliyse veya tür desteklenmiyorsa None."""
+    suffix = Path(file_path).suffix.lower() if file_path else ""
     try:
-        from permission_manager import permission_manager
-        allowed = permission_manager.check_permission(
-            "write_file",
-            file_path or "fuzzy_diff_apply",
-            agent_name="diff_engine"
-        )
-    except Exception as exc:
-        logger.warning("PermissionManager denetiminde hata: %s", exc)
-        allowed = False
+        if suffix == ".py":
+            ast.parse(text)
+        elif suffix == ".json":
+            json.loads(text)
+        else:
+            return None
+    except SyntaxError as exc:
+        return f"SyntaxError satır {exc.lineno}: {exc.msg}"
+    except ValueError as exc:
+        return f"JSON hatası: {exc}"
+    return None
 
-    if allowed:
-        _record_fuzzy_audit(file_path, line_no, best_ratio)
-        return new_text, True, f"Fuzzy eşleşme (%{best_ratio * 100:.1f}) kullanıcı onayı ile uygulandı."
-    else:
-        return original_text, False, f"Fuzzy eşleşme (%{best_ratio * 100:.1f}) 70-89% aralığında olduğu için onaylanmadı/reddedildi."
+
+def _error_context(text: str, err: str, pad: int = 3) -> str:
+    """Hatalı satırı ±pad satırla, '█' işaretli gösterir (aider linter tree_context fikri)."""
+    m = re.search(r"satır (\d+)", err or "")
+    if not m:
+        return ""
+    lines = (text or "").splitlines()
+    n = int(m.group(1))
+    if not 1 <= n <= len(lines):
+        return ""
+    lo, hi = max(1, n - pad), min(len(lines), n + pad)
+    body = "\n".join(f"{'█' if i == n else ' '}{i:4d}| {lines[i - 1]}" for i in range(lo, hi + 1))
+    return f"\n{body}"
 
 
 def apply_surgical_edit(
@@ -292,18 +350,33 @@ def apply_surgical_edit(
         return edit_content, True, "Yeni dosya oluşturuldu."
 
     if not has_diff_blocks(edit_content):
+        # Sentaks koruması (tam dosya): mevcut dosya geçerliyken bozuk tam dosya yazılmaz.
+        # Orijinal zaten bozuksa (onarım turu) yazıma izin verilir.
+        full_err = _syntax_error(edit_content, file_path)
+        if full_err and "indent" in full_err:
+            # Model tüm dosyayı tek tip girintiyle göndermiş (aider match_but_for_leading_whitespace fikri)
+            _ded = textwrap.dedent(edit_content)
+            if _ded != edit_content and _syntax_error(_ded, file_path) is None:
+                return _ded, True, "Tam dosya içeriği güncellendi (ortak girinti kaldırıldı)."
+        if full_err and _syntax_error(original_text, file_path) is None:
+            logger.warning("[SYNTAX-GUARD] Tam dosya reddedildi (%s): %s", file_path or "dosya", full_err)
+            return original_text, False, (f"Tam dosya sentaks hatası ürettiği için reddedildi ({full_err})."
+                                          + _error_context(edit_content, full_err))
         return edit_content, True, "Tam dosya içeriği güncellendi."
 
     current_text = original_text
     blocks = extract_diff_blocks(edit_content)
     applied_count = 0
     messages = []
+    all_exact = True
 
     for idx, (search_c, replace_c) in enumerate(blocks, 1):
         updated_text, success, msg = apply_search_replace_block(current_text, search_c, replace_c, file_path=file_path)
         if success:
             current_text = updated_text
             applied_count += 1
+            if not msg.startswith("Tam "):
+                all_exact = False
             messages.append(f"Blok #{idx}: {msg}")
         else:
             messages.append(f"Blok #{idx} BAŞARISIZ: {msg}")
@@ -311,6 +384,15 @@ def apply_surgical_edit(
 
     if applied_count == 0:
         return original_text, False, "Hiçbir SEARCH/REPLACE bloğu uygulanamadı: " + "; ".join(messages)
+
+    # Sentaks koruması: yama geçerli dosyayı bozuyorsa tüm sonucu reddet (orijinal korunur).
+    # Orijinal zaten bozuksa: yalnızca yama geçerliyse veya tüm bloklar %100 eşleşmeyse izin ver.
+    new_err = _syntax_error(current_text, file_path)
+    if new_err and current_text != original_text:
+        if _syntax_error(original_text, file_path) is None or not all_exact:
+            logger.warning("[SYNTAX-GUARD] Yama reddedildi (%s): %s", file_path or "dosya", new_err)
+            return original_text, False, (f"Yama sentaks hatası ürettiği için reddedildi ({new_err})."
+                                          + _error_context(current_text, new_err))
 
     status_msg = f"{applied_count}/{len(blocks)} blok uygulandı. " + "; ".join(messages)
     return current_text, (applied_count == len(blocks)), status_msg

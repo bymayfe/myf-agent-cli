@@ -73,6 +73,7 @@ except ImportError:
 
 # ── Proje modulleri ───────────────────────────────────────────────────────
 from settings          import settings
+from project_folder    import check_project_target  # saf yardimci (engine ile ortak)
 from config            import (print_config, list_providers,
                                 get_active_provider_name,
                                 set_active_provider, reload_config,
@@ -86,6 +87,7 @@ from session_manager   import session_manager, extract_smart_title_and_slug
 from reach_engine      import reach_engine
 from codebase_graph    import codebase_graph
 from command_registry  import CommandRegistry
+from safe_input        import ask
 
 logging.basicConfig(
     level=logging.WARNING,
@@ -93,6 +95,98 @@ logging.basicConfig(
     handlers=[logging.FileHandler(_HERE / "agent_system.log",
                                    encoding="utf-8", mode="a")],
 )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Yardimcilar: plan isaretcisi filtresi, /cd klasor mantigi, banner ipucu
+# ═══════════════════════════════════════════════════════════════════════════
+
+_PLAN_MARKERS = ("<<PLAN>>", "<<END_PLAN>>")
+
+
+def strip_plan_markers(text: str) -> str:
+    """Tam metinden yalnizca <<PLAN>> / <<END_PLAN>> isaretci satirlarini cikarir."""
+    if not text:
+        return text
+    kept = [ln for ln in text.splitlines(keepends=True) if ln.strip() not in _PLAN_MARKERS]
+    return "".join(kept)
+
+
+class PlanMarkerFilter:
+    """
+    Streaming token akisindan <<PLAN>> / <<END_PLAN>> satirlarini suzer.
+    Satir basi bir isaretcinin on eki olabilecek kismi bekletir; digerlerini aninda yazar.
+    """
+
+    def __init__(self, sink):
+        self._sink = sink
+        self._buf = ""
+        self._passthru = False  # mevcut satir isaretci olamayacagi belli oldu
+
+    def _could_be_marker(self, partial: str) -> bool:
+        t = partial.strip()
+        return bool(t) and any(m.startswith(t) for m in _PLAN_MARKERS)
+
+    def __call__(self, token: str, token_type: str = "content") -> None:
+        if token_type != "content":
+            self._sink(token, token_type)
+            return
+        for ch in token:
+            if ch == "\n":
+                if not self._passthru and self._buf.strip() in _PLAN_MARKERS:
+                    self._buf = ""  # isaretci satiri (sonundaki \n dahil) atla
+                else:
+                    self._sink(self._buf + "\n", "content")
+                    self._buf = ""
+                self._passthru = False
+                continue
+            if self._passthru:
+                self._sink(ch, "content")
+                continue
+            self._buf += ch
+            if not self._could_be_marker(self._buf) and self._buf.strip():
+                self._sink(self._buf, "content")
+                self._buf = ""
+                self._passthru = True
+
+    def flush(self) -> None:
+        if self._buf and self._buf.strip() not in _PLAN_MARKERS:
+            self._sink(self._buf, "content")
+        self._buf = ""
+        self._passthru = False
+
+
+def mode_hint(mode: str) -> str:
+    """Aktif calisma moduna uygun baslangic ipucu."""
+    if mode == "sequential":
+        return "Mod 1 (Pipeline): NOVA ile planı netleştirin; hazır olunca pipeline otomatik teklif edilir veya /run ile başlatın."
+    if mode == "subagent":
+        return "Mod 2 (Subagent): NOVA ile planı netleştirin; hazır olunca /run ile dinamik ajan orkestrasyonu başlar."
+    return "Mod 3 (Chat): Her satır serbest sohbet isteğidir; pipeline yalnızca /run ile başlar."
+
+
+_CD_STATE: dict = {"folder": None}  # /cd ile secilen aktif proje klasoru
+
+
+def apply_project_folder(sess, path: Path, confirm_create: bool = False) -> tuple[bool, str]:
+    """
+    Aktif oturumun proje klasorunu ayarlar (/cd ve pipeline-baslangic akisi ortak kullanir).
+    Returns (ok, mesaj).
+    """
+    p = Path(path).expanduser().resolve()
+    reason = check_project_target(p)
+    if reason:
+        return False, reason
+    if not p.exists() and confirm_create:
+        ans = ask(ChatUI._c(f"  Klasor yok: {p}\n  Olusturulsun mu? [E/h]: ", Fore.YELLOW)).strip().lower()
+        if ans in ("h", "hayir", "n", "no"):
+            return False, "Iptal edildi."
+    if p.exists() and not p.is_dir():
+        return False, f"Bu yol bir klasor degil: {p}"
+    sess.set_custom_project_dir(p)
+    sess.set_title(p.name)
+    _CD_STATE["folder"] = p
+    return True, str(p)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -133,6 +227,25 @@ class ChatUI:
     @classmethod
     def error(cls, text: str) -> None:
         print(cls._c(f"\n  [!!]  {text}", Fore.RED, Style.BRIGHT))
+
+    @classmethod
+    def run_result(cls, result: dict, details: str, label: str = "Proje") -> None:
+        """Koşu sonucunu result["status"]'a göre raporla (partial/failed'da sahte başarı yazma)."""
+        status = (result or {}).get("status") or "success"
+        n = len((result or {}).get("files_written") or [])
+        if status == "success":
+            cls.success(f"{label} basariyla tamamlandi! {n} dosya uretildi.\n{details}")
+        elif status == "partial":
+            reason = (result or {}).get("progress_summary") or "dogrulama/test hatasi suruyor"
+            cls.system(
+                f"{label} KISMEN tamamlandi (partial): {n} dosya uretildi, ancak sorunlar var.\n"
+                f"  Neden: {reason}\n  /continue ile devam edebilirsiniz.\n{details}"
+            )
+        elif status == "cancelled":
+            cls.system(f"{label} iptal edildi.\n{details}")
+        else:
+            failed = ", ".join((result or {}).get("failed_agents") or []) or "bilinmiyor"
+            cls.error(f"{label} BASARISIZ (failed): basarisiz ajanlar: {failed}; {n} dosya.\n{details}")
 
     @classmethod
     def info(cls, text: str) -> None:
@@ -363,8 +476,8 @@ class CommandHub:
             "/permission", "/security", "/new", "/search", "/reach", "/graph", "/codemap",
             "/think", "/model", "/setmodel", "/mode", "/mod", "/settings", "/name",
             "/agents", "/add", "/remove", "/delete", "/clear", "/cls", "/provider",
-            "/reset", "/status", "/dir", "/open", "/resume", "/sessions", "/history",
-            "/continue", "/devam", "/purge", "/config", "/logs", "/quota", "/limits",
+            "/reset", "/status", "/dir", "/open", "/cd", "/klasor", "/resume", "/sessions", "/history",
+            "/continue", "/devam", "/purge", "/temizle", "/cleanup", "/config", "/logs", "/quota", "/limits",
             "/bakiye", "/ui", "/checkpoints", "/commits", "/rollback", "/revert",
             "/changes", "/apply", "/discard", "/test", "/verify"
         }
@@ -420,6 +533,8 @@ class CommandHub:
             "/apply":      self._apply_cmd,
             "/discard":    self._discard_cmd,
             "/dir":        self._dir_open,
+            "/cd":         self._cd_cmd,
+            "/klasor":     self._cd_cmd,
             "/open":       self._dir_open,
             "/resume":     self._resume,
             "/sessions":   self._resume,
@@ -427,6 +542,8 @@ class CommandHub:
             "/continue":   self._continue_cmd,
             "/devam":      self._continue_cmd,
             "/purge":      self._purge_sessions,
+            "/temizle":    self._cleanup_orphans,
+            "/cleanup":    self._cleanup_orphans,
             "/config":     self._config_show,
             "/logs":       self._logs,
             "/quota":      self._quota_cmd,
@@ -642,7 +759,7 @@ class CommandHub:
         target_ref = arg.strip()
         if not target_ref or target_ref.lower() == "list":
             self._checkpoints_cmd()
-            target_ref = input(self.ui._c("  Geri dönülecek commit hash veya no: ", Fore.YELLOW)).strip()
+            target_ref = ask(self.ui._c("  Geri dönülecek commit hash veya no: ", Fore.YELLOW)).strip()
 
         if not target_ref:
             return
@@ -658,7 +775,7 @@ class CommandHub:
                 return
 
         # ── Kullanıcıdan açık onay iste ────────────────────────────────────
-        confirm = input(self.ui._c(
+        confirm = ask(self.ui._c(
             f"  ⚠️  '{target_ref[:8]}' checkpoint'ine dönülecek (untracked dosyalar temizlenecek). Onaylıyor musunuz? [e/H]: ",
             Fore.YELLOW,
             Style.BRIGHT
@@ -707,7 +824,7 @@ class CommandHub:
             print(f"  [3] İnteraktif Chat  : {mode_labels['interactive']}")
             curr = settings.execution_mode
             print(f"\n  Aktif Mod: {self.ui._c(curr.upper(), Fore.GREEN, Style.BRIGHT)} ({mode_labels.get(curr, '')})\n")
-            ans = input(self.ui._c("  Seçiminiz [1 / 2 / 3 / Enter=İptal]: ", Fore.YELLOW)).strip().lower()
+            ans = ask(self.ui._c("  Seçiminiz [1 / 2 / 3 / Enter=İptal]: ", Fore.YELLOW)).strip().lower()
             if ans in ("1", "sequential", "sirali"):
                 settings.execution_mode = "sequential"
                 self.ui.success(f"Mod: [1] {mode_labels['sequential']} seçildi.")
@@ -757,7 +874,7 @@ class CommandHub:
             print(f"  {c(str(i), Fore.YELLOW, Style.BRIGHT)}. {label:<32} {c(val_str, Fore.WHITE, Style.BRIGHT)}")
         print(f"\n  {c('0', Fore.WHITE)}. Cikis\n")
 
-        secim = input(c(f"  Degistir [1-{len(fields)} / 0]: ", Fore.CYAN)).strip()
+        secim = ask(c(f"  Degistir [1-{len(fields)} / 0]: ", Fore.CYAN)).strip()
         if not secim.isdigit() or secim == "0":
             return
 
@@ -774,7 +891,7 @@ class CommandHub:
             if key == "think_mode":
                 self.ui.think_status(settings.think_mode)
         else:
-            val = input(c(f"  {label} [{current}]: ", Fore.CYAN)).strip()
+            val = ask(c(f"  {label} [{current}]: ", Fore.CYAN)).strip()
             if val:
                 if key == "default_model":
                     new_val = settings.set_model_all(val)
@@ -811,7 +928,7 @@ class CommandHub:
                     print(f"    {idx}. {sm}{mark}")
                 print(f"    {len(saved)+1}. [Sunucudan Aktif Modeli Otomatik Algıla]")
             print(ui._c("  Kullanım: Numara seçin, 's' (otomatik algıla) veya yeni model adı girin\n", Fore.WHITE))
-            arg = input(ui._c(f"  Model seçimi [{settings.default_model}]: ", Fore.CYAN)).strip()
+            arg = ask(ui._c(f"  Model seçimi [{settings.default_model}]: ", Fore.CYAN)).strip()
 
             if saved and arg.isdigit():
                 val = int(arg)
@@ -842,7 +959,7 @@ class CommandHub:
 
     def _name(self, arg: str):
         if not arg:
-            arg = input(ChatUI._c(
+            arg = ask(ChatUI._c(
                 f"  Yeni isim [{settings.coordinator_name}]: ", Fore.CYAN
             )).strip()
         if arg:
@@ -878,7 +995,7 @@ class CommandHub:
         print("  3. always_allow  - HER SEYE HER ZAMAN IZIN VER (Tam Otonom Mod)")
         print()
 
-        ans = input(c("  Mod seciniz [1-3, Enter=mevcut]: ", Fore.YELLOW)).strip()
+        ans = ask(c("  Mod seciniz [1-3, Enter=mevcut]: ", Fore.YELLOW)).strip()
         if ans == "1":
             settings.permission_mode = "ask"
             ui.success("Guvenlik modu: 'ask' (Her islemde sorulacak)")
@@ -897,7 +1014,7 @@ class CommandHub:
                 self.coord.refresh_settings()
                 return
             subprocess.run([sys.executable, str(manage), "list"])
-            aid = input(ChatUI._c("\n  Silmek istediginiz Agent ID (0=iptal): ", Fore.YELLOW)).strip()
+            aid = ask(ChatUI._c("\n  Silmek istediginiz Agent ID (0=iptal): ", Fore.YELLOW)).strip()
             if aid and aid != "0":
                 subprocess.run([sys.executable, str(manage), "remove", aid])
                 self.coord.refresh_settings()
@@ -942,7 +1059,7 @@ class CommandHub:
         print("  0. İptal")
         print()
 
-        choice = input(c("  Seçiminiz [1-4 / 0]: ", Fore.YELLOW)).strip()
+        choice = ask(c("  Seçiminiz [1-4 / 0]: ", Fore.YELLOW)).strip()
         if choice == "1":
             self._delete_session_interactive("")
         elif choice == "2":
@@ -1027,7 +1144,7 @@ class CommandHub:
             print(f"      ↳ {s['folder_name']}")
         print()
 
-        choice = input(c("  Silmek istediğiniz numara [Örn: 1, 1-5 (sohbet), 1 -f (dosyaları da sil) / 0=iptal]: ", Fore.YELLOW)).strip()
+        choice = ask(c("  Silmek istediğiniz numara [Örn: 1, 1-5 (sohbet), 1 -f (dosyaları da sil) / 0=iptal]: ", Fore.YELLOW)).strip()
         indices, delete_files = self._parse_selection_indices(choice, len(sessions))
         if indices:
             deleted_names = []
@@ -1065,7 +1182,7 @@ class CommandHub:
                 print(f"     {p['key_url']}")
         print()
 
-        secim = input(c(f"  [1-{len(providers)}, Enter=iptal]: ", Fore.YELLOW)).strip()
+        secim = ask(c(f"  [1-{len(providers)}, Enter=iptal]: ", Fore.YELLOW)).strip()
         if not secim.isdigit() or not (1 <= int(secim) <= len(providers)):
             return
 
@@ -1087,13 +1204,13 @@ class CommandHub:
             if active_key:
                 masked = active_key[:8] + "..." + active_key[-4:] if len(active_key) > 12 else "***"
                 print(c(f"  ✓ Kayıtlı API anahtarı: {masked}", Fore.GREEN))
-                change = input(c("  Anahtarı değiştirmek ister misiniz? [e/H]: ", Fore.YELLOW)).strip().lower()
+                change = ask(c("  Anahtarı değiştirmek ister misiniz? [e/H]: ", Fore.YELLOW)).strip().lower()
                 if change in ("e", "evet", "y", "yes"):
                     active_key = ""
 
             if not active_key:
                 print(c(f"\n  [!] {chosen['label']} için API anahtarı gerekiyor.", Fore.YELLOW))
-                user_key = input(c(f"  API Anahtarını girin ({key_env or 'API_KEY'}) / Enter=iptal: ", Fore.CYAN)).strip()
+                user_key = ask(c(f"  API Anahtarını girin ({key_env or 'API_KEY'}) / Enter=iptal: ", Fore.CYAN)).strip()
                 if user_key:
                     if key_env:
                         os.environ[key_env] = user_key
@@ -1126,7 +1243,7 @@ class CommandHub:
         print(f"  {add_option_idx}. {c('[+ Yeni Model Ekle / Özel İsim Gir]', Fore.YELLOW, Style.BRIGHT)}")
         print()
 
-        m_secim = input(c(f"  Model seçin [1-{add_option_idx}, Enter=varsayılan]: ", Fore.CYAN)).strip()
+        m_secim = ask(c(f"  Model seçin [1-{add_option_idx}, Enter=varsayılan]: ", Fore.CYAN)).strip()
         selected_model = None
 
         if m_secim.isdigit():
@@ -1134,7 +1251,7 @@ class CommandHub:
             if 1 <= m_val <= len(saved_models):
                 selected_model = saved_models[m_val - 1]
             elif m_val == add_option_idx:
-                new_m_name = input(c("  Yeni Model Adı (Örn: nvidia/nemotron-3.5-lightning-30b-a3b): ", Fore.YELLOW)).strip()
+                new_m_name = ask(c("  Yeni Model Adı (Örn: nvidia/nemotron-3.5-lightning-30b-a3b): ", Fore.YELLOW)).strip()
                 if new_m_name:
                     add_provider_model(name, new_m_name)
                     selected_model = new_m_name
@@ -1183,6 +1300,19 @@ class CommandHub:
         print(f"  🔋 Lokal Motor  : {c('Ollama / llama.cpp (Sınırsız / Çevrimdışı)', Fore.GREEN)}")
         print(c("  " + "=" * 55 + "\n", Fore.CYAN))
 
+    def _cd_cmd(self, arg):
+        """/cd <yol>: aktif proje klasorunu ayarla; argumansiz mevcut klasoru goster."""
+        arg = (arg or "").strip().strip('"').strip("'")
+        curr = session_manager.current_session
+        if not arg:
+            ChatUI.info(f"Aktif proje klasoru: {os.path.abspath(get_output_dir())}")
+            return
+        ok, msg = apply_project_folder(curr, Path(arg), confirm_create=True)
+        if ok:
+            ChatUI.success(f"Proje klasoru ayarlandi: {msg}")
+        else:
+            ChatUI.error(msg)
+
     def _dir_open(self, _):
         """Proje klasörünü aç veya yolunu göster."""
         abs_path = os.path.abspath(get_output_dir())
@@ -1223,7 +1353,7 @@ class CommandHub:
         print(c("  💡 İpucu: 'd1' veya 'd1-5' sadece sohbeti temizler (kodları korur).", Fore.WHITE))
         print(c("            Dosyaları da silmek için: 'd1 -f' veya 'd1-5 --files'", Fore.YELLOW))
         print()
-        secim = input(c("  Yükle [1-N], Sohbeti Sil [d1, d1-5], Dosyalarla Sil [d1 -f], 0=iptal: ", Fore.YELLOW)).strip().lower()
+        secim = ask(c("  Yükle [1-N], Sohbeti Sil [d1, d1-5], Dosyalarla Sil [d1 -f], 0=iptal: ", Fore.YELLOW)).strip().lower()
 
         if not secim or secim in ("0", "iptal", "exit", "q"):
             ui.system("Iptal edildi.")
@@ -1324,10 +1454,73 @@ class CommandHub:
             ChatUI.system("🎯 Pipeline Modu aktif — Doğrudan QA / Test Mühendisi (ve gerekirse Onarım) aşamasına geçiliyor...")
             self.session._run_pipeline(start_from_role="qa_tester")
 
+    def _cleanup_orphans(self, _=None):
+        """/resume'dan silinmiş (d1) ama dosyaları kalmış projeleri onayla diskten sil."""
+        ui = ChatUI
+        c = ui._c
+        items = session_manager.list_orphaned_projects()
+        if not items:
+            ui.system("Temizlenecek dosya yok: sohbeti silinmiş ama dosyaları kalan proje bulunamadı.")
+            return
+
+        def _fmt(n):
+            for unit in ("B", "KB", "MB", "GB"):
+                if n < 1024:
+                    return f"{n:.0f} {unit}"
+                n /= 1024
+            return f"{n:.1f} TB"
+
+        print(c("\n  🧹 SOHBETİ SİLİNMİŞ, DOSYALARI KALAN PROJELER", Fore.CYAN, Style.BRIGHT))
+        print(c("  " + "=" * 60, Fore.CYAN))
+        for i, it in enumerate(items, 1):
+            print(f"  [{i}] {c(it['name'], Fore.WHITE, Style.BRIGHT)}  {it['files']} dosya · {_fmt(it['size'])}")
+            print(c(f"      {it['path']}", Fore.WHITE))
+        print()
+        sel = ask(c("  Silinecekler [Örn: 1, 1-3, 1,4 / hepsi / 0=iptal]: ", Fore.YELLOW)).strip().lower()
+        if not sel or sel == "0":
+            ui.system("İptal.")
+            return
+        chosen: set[int] = set()
+        if sel in ("hepsi", "all", "*"):
+            chosen = set(range(1, len(items) + 1))
+        else:
+            for part in sel.replace(" ", "").split(","):
+                try:
+                    if "-" in part:
+                        a, b = part.split("-", 1)
+                        chosen |= set(range(int(a), int(b) + 1))
+                    elif part:
+                        chosen.add(int(part))
+                except ValueError:
+                    ui.error(f"Geçersiz seçim: {part}")
+                    return
+        targets = [items[i - 1] for i in sorted(chosen) if 1 <= i <= len(items)]
+        if not targets:
+            ui.system("Seçim boş, iptal.")
+            return
+
+        print(c("\n  Şu klasörler TÜM DOSYALARIYLA kalıcı olarak silinecek:", Fore.RED, Style.BRIGHT))
+        for it in targets:
+            print(c(f"    - {it['path']}", Fore.RED))
+        confirm = ask(c("  Emin misiniz? Bu işlem geri alınamaz. [evet / h]: ", Fore.RED, Style.BRIGHT)).strip().lower()
+        if confirm not in ("e", "evet", "y", "yes"):
+            ui.system("İptal.")
+            return
+        done = 0
+        for it in targets:
+            try:
+                if session_manager.purge_orphaned_project(it["path"]):
+                    done += 1
+                else:
+                    ui.error(f"Güvenlik kontrolü nedeniyle atlandı: {it['path']}")
+            except Exception as exc:
+                ui.error(f"Silinemedi: {it['path']} ({exc})")
+        ui.success(f"{done} proje klasörü silindi.")
+
     def _purge_sessions(self, _):
         """Tüm oturumları ve projeleri disken temizle."""
         ui = ChatUI
-        confirm = input(ui._c(
+        confirm = ask(ui._c(
             "\n  [UYARI] TUM eski oturumlar ve projeler silinecek! Emin misiniz? [evet / h]: ",
             Fore.RED, Style.BRIGHT
         )).strip().lower()
@@ -1346,7 +1539,7 @@ class CommandHub:
         """
         raw_path = arg.strip().strip('"').strip("'")
         if not raw_path:
-            raw_path = input(ChatUI._c("  Eklemek istediginiz dosya veya klasor yolunu surukleyin / yazin: ", Fore.CYAN)).strip().strip('"').strip("'")
+            raw_path = ask(ChatUI._c("  Eklemek istediginiz dosya veya klasor yolunu surukleyin / yazin: ", Fore.CYAN)).strip().strip('"').strip("'")
 
         if not raw_path:
             ChatUI.system("Iptal edildi.")
@@ -1646,7 +1839,7 @@ class ChatSession:
         active_name = get_active_provider_name()
         label = next((p["label"] for p in providers if p["is_active"]), active_name)
         print(ChatUI._c(f"\n  Aktif saglayici: {label}", Fore.CYAN))
-        ans = input(ChatUI._c(
+        ans = ask(ChatUI._c(
             "  Degistirmek ister misiniz? [e / Enter]: ", Fore.WHITE
         )).strip().lower()
         if ans in ("e", "evet", "y", "yes"):
@@ -1665,7 +1858,7 @@ class ChatSession:
         # Model secimi
         curr_short = settings.default_model.split("/")[-1]
         print(ChatUI._c(f"\n  Aktif Model: {Fore.YELLOW}{curr_short}{Style.RESET_ALL}{Fore.CYAN} ({settings.default_model})", Fore.CYAN))
-        m_ans = input(ChatUI._c(
+        m_ans = ask(ChatUI._c(
             "  Modeli değiştirmek ister misiniz? [e / Enter]: ", Fore.WHITE
         )).strip().lower()
         if m_ans in ("e", "evet", "y", "yes"):
@@ -1680,7 +1873,7 @@ class ChatSession:
         curr_mode = settings.execution_mode
         num_tag = "1" if curr_mode == "sequential" else ("2" if curr_mode == "subagent" else "3")
         print(ChatUI._c(f"\n  Çalışma Modu: [{num_tag}] {curr_mode.upper()} ({mode_labels.get(curr_mode, '')})", Fore.CYAN))
-        mode_ans = input(ChatUI._c(
+        mode_ans = ask(ChatUI._c(
             "  Değiştirmek ister misiniz? [1: Sıralı / 2: Subagent / 3: Chat / Enter]: ", Fore.WHITE
         )).strip().lower()
         if mode_ans in ("1", "sequential", "sirali"):
@@ -1709,7 +1902,7 @@ class ChatSession:
 
         print(ChatUI._c(
             "\n  Hazır. Terminale doğrudan isteğinizi yazın.\n"
-            "  Mod 3 (Chat): Her satır serbest sohbet isteğidir; pipeline yalnızca /run ile başlar.\n"
+            f"  {mode_hint(settings.execution_mode)}\n"
             "  /help ile komutları görün; Tab ile komut tamamlama aktiftir.\n",
             Fore.WHITE, Style.BRIGHT
         ))
@@ -1722,7 +1915,8 @@ class ChatSession:
 
         while True:
             try:
-                user_input = self.input.read(
+                queued, self._queued_input = getattr(self, "_queued_input", None), None
+                user_input = queued or self.input.read(
                     name=settings.coordinator_name,
                     think_on=settings.think_mode,
                 )
@@ -1916,10 +2110,11 @@ class ChatSession:
             full_text  = ""
             start_pipe = False
 
+            plan_filter = PlanMarkerFilter(self.ui.stream_token)
             try:
                 full_text, start_pipe = self.coord.chat(
                     user_input,
-                    on_token=self.ui.stream_token,
+                    on_token=plan_filter,
                     allow_pipeline=settings.execution_mode != "interactive",
                 )
             except KeyboardInterrupt:
@@ -1932,6 +2127,7 @@ class ChatSession:
                 self.ui.system("'ollama serve' calistigindan emin olun.")
                 continue
 
+            plan_filter.flush()
             self.ui.stream_end()
 
             # Koordinatör yanıtında canlı arama çağrısı [SEARCH: ...] varsa çalıştır ve cevabı tamamla
@@ -1949,10 +2145,11 @@ class ChatSession:
                 print(f"  {Fore.CYAN}{Style.BRIGHT}└── 🎯 [Araç Bulguları Koordinatöre İletildi] ───────────────────────────{Style.RESET_ALL}\n")
 
                 self.ui.stream_begin(settings.coordinator_name)
+                plan_filter2 = PlanMarkerFilter(self.ui.stream_token)
                 try:
                     followup_text, followup_pipe = self.coord.chat(
                         f"--- [CANLI ARAŞTIRMA SONUÇLARI: {tool_q}] ---\n{tool_results}\nLütfen bu güncel bilgileri kullanarak soruma net yanıt ver.",
-                        on_token=self.ui.stream_token,
+                        on_token=plan_filter2,
                         allow_pipeline=settings.execution_mode != "interactive",
                     )
                     full_text += f"\n\n{followup_text}"
@@ -1961,6 +2158,7 @@ class ChatSession:
                 except Exception as exc:
                     self.ui.error(f"Arama sonrası LLM hatası: {exc}")
                 finally:
+                    plan_filter2.flush()
                     self.ui.stream_end()
 
             # Her sohbet dönümünde konuşma geçmişini aktif oturuma kaydet
@@ -2006,7 +2204,8 @@ class ChatSession:
                     continue
             else:
                 proposed = content
-            staged.append({"filename": filename, "path": target, "content": proposed, "exists": exists})
+            staged.append({"filename": filename, "path": target, "content": proposed, "exists": exists,
+                           "truncated": bool(block.get("truncated"))})
 
         if staged:
             self._pending_edits = staged
@@ -2040,25 +2239,48 @@ class ChatSession:
                 return
 
         names = ", ".join(edit["filename"] for edit in edits)
-        confirm = input(ChatUI._c(f"  {len(edits)} dosya yazılacak ({names}). Onaylıyor musun? [e/H]: ", Fore.YELLOW)).strip().lower()
+        confirm = ask(ChatUI._c(f"  {len(edits)} dosya yazılacak ({names}). Onaylıyor musun? [e/H]: ", Fore.YELLOW)).strip().lower()
         if confirm not in ("e", "evet", "y", "yes"):
             self.ui.system("Değişiklikler uygulanmadı; kuyrukta tutuluyor.")
             return
 
-        from permission_manager import permission_manager
+        # Pipeline ile aynı yazım yolu (izin kontrolü, kısmi blok birleştirme, kesik yanıt kurtarma,
+        # sentaks koruması); eskiden write_text ile ham yazılıyordu.
+        from fix_engine import _save_code_blocks
         applied: list[str] = []
         for edit in edits:
-            path = edit["path"]
-            if not permission_manager.check_permission("write_file", str(path), agent_name=settings.coordinator_name):
-                self.ui.system(f"İzin verilmedi, atlandı: {edit['filename']}")
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(edit["content"], encoding="utf-8")
-            applied.append(edit["filename"])
+            applied += _save_code_blocks(
+                [{"filename": edit["filename"], "content": edit["content"], "truncated": edit.get("truncated")}],
+                agent_name=settings.coordinator_name, agent_role=None)
 
         self._pending_edits = [edit for edit in self._pending_edits if edit not in edits or edit["filename"] not in applied]
         if applied:
             self.ui.success(f"Uygulandı: {', '.join(applied)}")
+            if settings.execution_mode == "interactive":
+                self._auto_test_after_apply()
+
+    _MAX_REFLECTIONS = 3
+
+    def _auto_test_after_apply(self) -> None:
+        """aider auto-test: uygulanan değişiklikten sonra testleri çalıştır; hata varsa (onayla) çıktıyı
+        sohbete geri ver ki model düzeltsin. Art arda en çok _MAX_REFLECTIONS tur; testler geçince sıfırlanır."""
+        from test_runner import run_code_verification_tests
+        from coordinator_agent import build_test_reflection
+        res = run_code_verification_tests(str(session_manager.current_session.project_dir))
+        if not res.get("error"):
+            self._reflections = 0
+            self.ui.success("Testler geçti.")
+            return
+        self._reflections = getattr(self, "_reflections", 0) + 1
+        if self._reflections > self._MAX_REFLECTIONS:
+            self.ui.warning(f"Testler hâlâ başarısız; {self._MAX_REFLECTIONS} düzeltme turu doldu, durduruldu.")
+            self._reflections = 0
+            return
+        ans = ask(ChatUI._c("  Testler başarısız. Hata çıktısı düzeltme için gönderilsin mi? [Enter=evet / h=hayır]: ",
+                            Fore.YELLOW)).strip().lower()
+        if ans in ("h", "hayir", "hayır", "n", "no"):
+            return
+        self._queued_input = build_test_reflection(res["error"], self._reflections, self._MAX_REFLECTIONS)
 
     # ── Pipeline ──────────────────────────────────────────
 
@@ -2075,7 +2297,7 @@ class ChatSession:
 
         print()
         prompt_txt = "  QA / Test Doğrulama aşaması başlatılıyor. Emin misiniz? [Enter=evet / h=hayir]: " if start_from_role else "  Pipeline baslatiliyor. Emin misiniz? [Enter=evet / h=hayir]: "
-        confirm = input(ChatUI._c(prompt_txt, Fore.YELLOW)).strip().lower()
+        confirm = ask(ChatUI._c(prompt_txt, Fore.YELLOW)).strip().lower()
 
         if confirm in ("h", "hayir", "n", "no"):
             ChatUI.system("Iptal.")
@@ -2089,7 +2311,7 @@ class ChatSession:
             target_dir = str(curr_sess.project_dir)
         else:
             # Proje kaydedilecek konumu ve klasor adini sor
-            default_path = curr_sess.project_dir
+            default_path = _CD_STATE["folder"] or curr_sess.project_dir
 
             print(c("\n  📂 PROJE KAYIT KONUMU SECIN", Fore.CYAN, Style.BRIGHT))
             print(c("  " + "=" * 60, Fore.CYAN))
@@ -2097,12 +2319,14 @@ class ChatSession:
             print(f"  [Enter = Varsayilan: {default_path}]")
             print()
 
-            raw_location = input(c("  Klasor Yolu / Konum: ", Fore.YELLOW)).strip().strip('"').strip("'")
+            raw_location = ask(c("  Klasor Yolu / Konum: ", Fore.YELLOW)).strip().strip('"').strip("'")
 
+            if not raw_location and _CD_STATE["folder"]:
+                raw_location = str(_CD_STATE["folder"])  # /cd ile secilen klasor varsayilan
             if raw_location:
-                target_path = Path(raw_location).resolve()
-                curr_sess.set_custom_project_dir(target_path)
-                curr_sess.set_title(target_path.name)
+                ok_f, msg_f = apply_project_folder(curr_sess, Path(raw_location))
+                if not ok_f:
+                    ChatUI.error(f"{msg_f} Varsayilan klasor kullanilacak.")
 
             target_dir = str(curr_sess.project_dir)
 
@@ -2114,7 +2338,7 @@ class ChatSession:
         print("  Optimize modu varsa Optimizer ajani STATUS: OPTIMIZED diyene kadar calisir.")
         print("  Hayir derseniz 3 denemeden sonra pes eder.")
         print()
-        auto_choice = input(c("  Full Otonomi aktif edilsin mi? [e/H]: ", Fore.YELLOW)).strip().lower()
+        auto_choice = ask(c("  Full Otonomi aktif edilsin mi? [e/H]: ", Fore.YELLOW)).strip().lower()
         
         if auto_choice in ("e", "evet", "y", "yes"):
             max_retries = -1  # run_pipeline'da akilli durdurma yonetiyor
@@ -2130,7 +2354,7 @@ class ChatSession:
         print("  konusunda tam yetki (Sandbox Modu) vermek ister misiniz?")
         print("  (Evet derseniz size hicbir sey sormadan arkaplanda calisirlar)")
         print()
-        sandbox_choice = input(c("  Sandbox Modu (Tam Yetki) aktif edilsin mi? [e/H]: ", Fore.YELLOW)).strip().lower()
+        sandbox_choice = ask(c("  Sandbox Modu (Tam Yetki) aktif edilsin mi? [e/H]: ", Fore.YELLOW)).strip().lower()
         
         from permission_manager import permission_manager
         if sandbox_choice in ("e", "evet", "y", "yes"):
@@ -2203,11 +2427,11 @@ class ChatSession:
             curr_sess.save(self.coord.history)
 
             abs_path = os.path.abspath(target_dir)
-            ChatUI.success(
-                f"Proje basariyla tamamlandi! {len(result['files_written'])} dosya uretildi.\n"
+            ChatUI.run_result(
+                result,
                 f"  🆔 Session ID: {curr_sess.session_id}\n"
                 f"  📁 Konum: {abs_path}\n"
-                f"  ⏱ Süre: {result['elapsed']:.1f}s"
+                f"  ⏱ Süre: {result['elapsed']:.1f}s",
             )
             self.cmds._status("")
 
@@ -2277,7 +2501,7 @@ class ChatSession:
             print(f"    ↳ [{a.pipeline_order}] {a.display_name}  ({a.role_type})")
         print()
 
-        confirm = input(c(
+        confirm = ask(c(
             "  Kaldığı yerden devam edilsin mi? [Enter=evet / h=hayir]: ",
             Fore.YELLOW
         )).strip().lower()
@@ -2307,10 +2531,11 @@ class ChatSession:
             )
             curr_sess.save(self.coord.history)
             abs_path = os.path.abspath(project_dir)
-            ui.success(
-                f"Pipeline tamamlandı! {len(result['files_written'])} dosya mevcut.\n"
+            ui.run_result(
+                result,
                 f"  📁 Konum: {abs_path}\n"
-                f"  ⏱ Süre: {result['elapsed']:.1f}s"
+                f"  ⏱ Süre: {result['elapsed']:.1f}s",
+                label="Pipeline",
             )
             self.cmds._status("")
         except KeyboardInterrupt:

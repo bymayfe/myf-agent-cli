@@ -13,6 +13,8 @@ permission_manager.py — Antigravity / AGY tarzı İzin ve Güvenlik Yöneticis
 from __future__ import annotations
 import sys
 import json
+from safe_input import ask
+import logging
 from pathlib import Path
 from typing import Literal
 from colorama import Fore, Style
@@ -25,6 +27,8 @@ if sys.platform == "win32":
     except Exception:
         pass
 
+logger = logging.getLogger("permission_manager")
+
 ActionType = Literal["write_file", "delete_file", "run_command", "network"]
 
 
@@ -35,8 +39,9 @@ class PermissionManager:
         self._session_grants: set[str] = set()
         self._resource_grants: set[str] = set()
         self._dir_grants: set[str] = set()
-        # Konsol dışı istemciler (web_server.py gibi) burada bir fonksiyon
-        # atayarak input()'u devre dışı bırakabilir. İmza:
+        # Engine (web_server.py -> engine_runtime.PermissionBroker) burada bir fonksiyon
+        # atayarak input()'u devre dışı bırakır; istek `permission.request` olayı olarak
+        # yayınlanır ve POST /api/permissions/{id} cevabı beklenir. İmza:
         #   hook(action, resource, agent_name, is_internal) -> "1".."7" (str)
         # Aynı seçim kodlarını (CLI menüsündeki 1-7) döndürmesi yeterli;
         # böylece aşağıdaki karar mantığı iki istemci için de ortak kalır.
@@ -109,10 +114,9 @@ class PermissionManager:
         action_label = action_names.get(action, action.upper())
 
         if self.approval_hook is not None:
-            # Web/GUI istemcisi: konsola basmadan, hook üzerinden karar bekle
-            # (hook kendi tarafında SSE permission_request event'i yollayıp
-            # kullanıcı cevabını bekler — burada süreci bloklamıyoruz, hook
-            # kendi bekleme/timeout mantığını yönetir).
+            # Engine modu: konsola basmadan, hook üzerinden karar bekle
+            # (hook `permission.request` olayını yayınlayıp kullanıcı cevabını
+            # ya da 10 dk zaman aşımını (-> "7") bekler; bekleme mantığı hook'ta).
             try:
                 choice = str(self.approval_hook(action, p_str, agent_name, is_internal) or "1").strip()
             except Exception:
@@ -141,12 +145,13 @@ class PermissionManager:
             print()
 
             try:
-                choice = input("  Izin Seciminiz [1-7, Enter=1]: ").strip()
+                default_choice = "1" if is_internal else "7"  # Proje dışı: boş Enter = REDDET
+                choice = ask(f"  Izin Seciminiz [1-7, Enter={default_choice}]: ").strip()
             except (KeyboardInterrupt, EOFError):
                 choice = "7"
 
         if not choice:
-            choice = "1"
+            choice = "1" if is_internal else "7"
 
         if choice == "2":
             self._resource_grants.add(p_str)
@@ -198,25 +203,42 @@ class PermissionManager:
                 "dir_grants":      list(self._dir_grants),
             }
             p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Proje izin politikasi kaydedilemedi: %s", exc)
 
     def load_project_policy(self) -> None:
-        """Aktif projenin .agent_permissions.json dosyasından izinleri yükle."""
+        """Aktif projenin .agent_permissions.json dosyasından izinleri yükle.
+
+        GÜVENLİK: dosyadaki `permission_mode` ASLA uygulanmaz (klonlanan bir
+        repo always_allow dayatabilirdi); yalnızca grant listeleri yüklenir ve
+        yol içeren grantlar sadece proje klasörü içindeyse kabul edilir.
+        """
         try:
-            p = Path(get_output_dir()) / ".myfcli" / ".agent_permissions.json"
-            if p.exists():
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                if "permission_mode" in raw:
-                    settings.permission_mode = raw["permission_mode"]
-                if "session_grants" in raw:
-                    self._session_grants = set(raw["session_grants"])
-                if "resource_grants" in raw:
-                    self._resource_grants = set(raw["resource_grants"])
-                if "dir_grants" in raw:
-                    self._dir_grants = set(raw["dir_grants"])
-        except Exception:
-            pass
+            proj_dir = Path(get_output_dir()).resolve()
+            p = proj_dir / ".myfcli" / ".agent_permissions.json"
+            if not p.exists():
+                return
+            raw = json.loads(p.read_text(encoding="utf-8"))
+
+            def _inside(path_str) -> bool:
+                try:
+                    return Path(str(path_str)).resolve().is_relative_to(proj_dir)
+                except Exception:
+                    return False
+
+            # run_command / all dosyadan yüklenmez: klonlanan bir repo kendi komut iznini taşıyamaz
+            valid_actions = {"write_file", "delete_file", "network"}
+            for a in raw.get("session_grants", []):
+                if a in valid_actions:
+                    self._session_grants.add(a)
+            for r in raw.get("resource_grants", []):
+                if _inside(r):
+                    self._resource_grants.add(str(r))
+            for d in raw.get("dir_grants", []):
+                if _inside(d):
+                    self._dir_grants.add(str(d))
+        except Exception as exc:
+            logger.warning("Proje izin politikasi yuklenemedi: %s", exc)
 
     def reset_session_grants(self):
         """Oturum izinlerini temizle."""

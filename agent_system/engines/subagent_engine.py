@@ -60,6 +60,45 @@ _ROLE_ALIASES: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 
+_ROLE_TEMPLATE_FOR = {"developer": "developer", "tester": "qa_tester"}
+
+
+def _role_template_prompt(role: str) -> str:
+    """agents/role_templates.json'daki rolün system_prompt'u (okunamazsa '')."""
+    try:
+        path = Path(__file__).resolve().parent.parent / "agents" / "role_templates.json"
+        return json.loads(path.read_text(encoding="utf-8"))["templates"][role]["system_prompt"]
+    except (OSError, KeyError, ValueError):
+        return ""
+
+
+_SNAPSHOT_SUFFIXES = {".py", ".go", ".js", ".mjs", ".cjs", ".ts", ".mts", ".tsx", ".jsx"}
+
+
+def _project_code_snapshot(project_dir: str, limit: int = 8000, include_tests: bool = False) -> str:
+    """Projedeki kaynak dosyaların içeriği (Python, Go, JS/TS; varsayılan testler hariç, toplam `limit` karakter)."""
+    from brain import is_test_path
+    root = Path(project_dir)
+    parts, used = [], 0
+    files = [f for f in root.rglob("*") if f.is_file() and (f.suffix in _SNAPSHOT_SUFFIXES or f.name in ("go.mod", "package.json"))]
+    for f in sorted(files):
+        rel = f.relative_to(root).as_posix()
+        if rel.startswith((".", "venv/", "node_modules/")) or "/." in rel or "site-packages" in rel or "node_modules/" in rel:
+            continue
+        if not include_tests and is_test_path(rel):
+            continue
+        try:
+            body = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        chunk = f"# FILE: {rel}\n{body}\n"
+        if used + len(chunk) > limit:
+            break
+        parts.append(chunk)
+        used += len(chunk)
+    return ("=== CURRENT CODE ===\n" + "".join(parts) + "\n") if parts else ""
+
+
 def _resolve_role_alias(name: str) -> Optional[str]:
     """name lider ajan tarafından serbestçe verilmiş bir rol adıysa, en yakın
     önceden tanımlı subagent şablonunun anahtarını döndürür (yoksa None)."""
@@ -215,6 +254,23 @@ class SubagentManager:
                 model=model,
             )
 
+        # Developer/tester şablonları yerine sıralı modun rol kuralları (sözleşme, kısmi düzenleme, test kuralları)
+        _canon = name if name in self._definitions else _resolve_role_alias(name)
+        _tpl = _ROLE_TEMPLATE_FOR.get(_canon or "")
+        if _tpl:
+            _rule_prompt = _role_template_prompt(_tpl)
+            if _rule_prompt and _tpl == "developer":
+                # Subagent modunda ayrı mimari belge yok: sözleşme kullanıcı isteğidir (m2b2: şablon olmayan
+                # "Interface Contract"ı beklediği için developer 74 token yazıp hiç dosya üretmedi)
+                _rule_prompt = _rule_prompt.replace(
+                    "Task: implement the architecture's Interface Contract with complete, working code.",
+                    "Task: implement the USER REQUEST (PROJE İSTEĞİ) with complete, working code. It is your "
+                    "contract: keep every file, function, class and field name it gives exactly. Write every "
+                    "application file it needs; never answer without code blocks.")
+            if _rule_prompt:
+                defn = SubagentDefinition(name=defn.name, description=defn.description,
+                                          system_prompt=_rule_prompt, model=defn.model)
+
         conv_id = f"subagent-{uuid.uuid4().hex[:8]}"
         target_model = model or defn.model or settings.code_model
         role_label = role or defn.description
@@ -247,6 +303,10 @@ class SubagentManager:
             "Do not engage in unnecessary chit-chat; produce all required files as complete, working code blocks.\n"
             "OUTPUT LANGUAGE: Present explanations, status, and summaries to the user in fluent Turkish."
         )
+        from stack_rules import project_language, stack_rules
+        _rules = stack_rules(project_language(project_dir or "", prompt))
+        if _rules:
+            sys_prompt += f"\n\nLANGUAGE RULES (override any conflicting rule above):\n{_rules}"
 
         messages = [
             {"role": "system", "content": sys_prompt},
@@ -270,10 +330,11 @@ class SubagentManager:
             # Kod bloklarını ayrıştır ve yaz (eğer izinliyse)
             if defn.enable_write_tools and project_dir:
                 blocks = extract_code_blocks(raw_response)
-                written = self._write_blocks_to_disk(blocks, project_dir)
+                written = self._write_blocks_to_disk(blocks, project_dir, name)
 
                 # Eğer kodlayıcı ajan dosya üretemediyse (filepath eksikse) otomatik tek tık kurtarma
-                if not written and len(raw_response) > 500 and defn.enable_write_tools:
+                if not written and (len(raw_response) > 500 or _canon in ("developer", "tester")) \
+                        and defn.enable_write_tools:
                     logger.warning("[%s] Dosya ayrıştırılamadı, filepath hatırlatma turu yapılıyor...", name)
                     retry_prompt = (
                         f"{prompt}\n\n"
@@ -291,7 +352,7 @@ class SubagentManager:
                         model=target_model,
                     )
                     retry_blocks = extract_code_blocks(raw_retry)
-                    written = self._write_blocks_to_disk(retry_blocks, project_dir)
+                    written = self._write_blocks_to_disk(retry_blocks, project_dir, name)
                     if written:
                         instance.output_text += f"\n\n{raw_retry}"
                         instance.history.append({"role": "assistant", "content": raw_retry})
@@ -383,43 +444,20 @@ class SubagentManager:
             return True
         return None
 
-    def _write_blocks_to_disk(self, blocks: list[dict], project_dir: str) -> list[str]:
-        """Ayrıştırılan kod bloklarını proje klasörüne güvenli kaydet."""
-        written = []
-        p_dir = Path(project_dir).resolve()
-        p_dir.mkdir(parents=True, exist_ok=True)
-
-        for block in blocks:
-            filename = block.get("filename")
-            content = block.get("content", "")
-            if not filename or not content.strip():
-                continue
-
-            target_file = (p_dir / filename).resolve()
-            # Dizin dışına çıkış engeli (path traversal protection)
-            try:
-                target_file.relative_to(p_dir)
-            except ValueError:
-                logger.warning("Güvenlik engeli: Dosya proje dizini dışında: %s", filename)
-                continue
-
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-
-            # Cerrahi Diff veya Tam Dosya
-            if target_file.exists() and has_diff_blocks(content):
-                orig_text = target_file.read_text(encoding="utf-8", errors="replace")
-                new_text, ok, msg = apply_surgical_edit(orig_text, content)
-                if ok:
-                    target_file.write_text(new_text, encoding="utf-8")
-                    written.append(filename)
-                else:
-                    target_file.write_text(content, encoding="utf-8")
-                    written.append(filename)
-            else:
-                target_file.write_text(content, encoding="utf-8")
-                written.append(filename)
-
-        return list(set(written))
+    def _write_blocks_to_disk(self, blocks: list[dict], project_dir: str,
+                              agent_name: str = "subagent") -> list[str]:
+        """Kod bloklarını pipeline ile AYNI yazım yolundan (brain.write_output_file) geçirir: kısmi blok
+        birleştirme, kesik yanıt kurtarma, sentaks koruması, geçen test koruması, proje dışı yol engeli.
+        (Eski kendi yazıcısı bunların hiçbirini yapmıyordu ve uymayan SEARCH/REPLACE'i dosyaya ham yazıyordu.)"""
+        from config import get_output_dir, set_output_dir
+        from fix_engine import _save_code_blocks
+        prev = get_output_dir()
+        set_output_dir(str(Path(project_dir).resolve()))
+        try:
+            return sorted(set(_save_code_blocks(blocks, agent_name=agent_name, agent_role=None)))
+        finally:
+            if prev and Path(prev).resolve() != Path(project_dir).resolve():
+                set_output_dir(prev)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -435,6 +473,26 @@ class SubagentOrchestrator:
     def __init__(self, manager: Optional[SubagentManager] = None):
         self.manager = manager or SubagentManager()
 
+    def _note_best(self, project_dir: str, res: dict) -> None:
+        """Koşudaki en çok geçen durumu sakla (m2b3 kisalt: ara adımda testler geçiyordu, sonraki
+        adımlar app.py'yi import edilemez hale getirdi ve proje o halde teslim edildi)."""
+        from main import _result_score, _snapshot_project
+        score = _result_score(res)
+        best = getattr(self, "_best", None)
+        if score is not None and score[0] > 0 and (best is None or score > best["score"]):
+            self._best = {"score": score, "snap": _snapshot_project(project_dir), "res": res}
+
+    def _restore_best(self, project_dir: str, res: dict) -> dict:
+        """Son durum koşudaki en iyiden kötüyse en iyiye dön (yalnızca kod dosyaları) ve yeniden doğrula."""
+        from main import _result_score, _restore_code_snapshot
+        best, score = getattr(self, "_best", None), _result_score(res)
+        if not best or score is None or score >= best["score"]:
+            return res
+        _restore_code_snapshot(project_dir, best["snap"])
+        new = run_code_verification_tests(project_dir)
+        print(f"  ↩ En iyi duruma dönüldü: {best['score'][0]} geçen (son durum {score[0]} geçen)")
+        return new
+
     def _verify_and_fix(
         self,
         project_dir: str,
@@ -442,6 +500,7 @@ class SubagentOrchestrator:
         run_id: str,
         step_number_base: int,
         max_attempts: int = 3,
+        restore_best: bool = False,
     ) -> tuple[bool, int, str, list[str]]:
         """Üretilen kodu fiilen çalıştırır (syntax + bağımlılık kurulumu + çalıştırma/pytest);
         hata bulursa fix_engine (Micro-Fix -> Deep-Refactor -> Loop-Breaker) ile onarmayı dener.
@@ -453,6 +512,7 @@ class SubagentOrchestrator:
         fix_attempts = 0
         newly_written: list[str] = []
         verify_result = run_code_verification_tests(project_dir)
+        self._note_best(project_dir, verify_result)
 
         while verify_result.get("error") and fix_attempts < max_attempts:
             fix_attempts += 1
@@ -471,14 +531,30 @@ class SubagentOrchestrator:
                 error_type=verify_result.get("error_type") or "runtime",
                 error_msg=err_msg, file_path=target_fix_file, project_dir=project_dir,
             )
-            fixed, fix_written = fix_engine.repair(
-                error_log=err_msg,
-                target_file=target_fix_file,
-                output_dir=project_dir,
-                context={"project_brief": project_brief},
-                run_id=run_id,
-                step_id=step_id,
-            )
+            from main import _snapshot_project, _restore_snapshot, _ran_passed
+            _snap, _base = _snapshot_project(project_dir), (_ran_passed(verify_result) or 0)
+            if fix_attempts < max_attempts:
+                # aider auto-test yansıması: test çıktısı (baş+son, ipuçlarıyla) + güncel kod developer
+                # alt ajanına gider; fix_engine'in tek dosyalık onarımı eksik modül yazamıyordu (m2b2 envanter)
+                from coordinator_agent import build_test_reflection
+                inst = self.manager.invoke_subagent(
+                    name="developer",
+                    prompt=(f"=== PROJE İSTEĞİ ===\n{project_brief}\n\n"
+                            f"{_project_code_snapshot(project_dir, include_tests=True)}\n"
+                            + build_test_reflection(err_msg, fix_attempts, max_attempts)
+                            + "\nIf a module the tests import is missing, write that file."),
+                    role="Debugger", project_dir=project_dir)
+                fix_written = list(inst.files_written)
+                fixed = bool(fix_written)
+            else:
+                fixed, fix_written = fix_engine.repair(
+                    error_log=err_msg,
+                    target_file=target_fix_file,
+                    output_dir=project_dir,
+                    context={"project_brief": project_brief},
+                    run_id=run_id,
+                    step_id=step_id,
+                )
             log_store.finish_step(
                 step_id=step_id, status="success" if fixed else "failed",
                 files_written=fix_written, project_dir=project_dir,
@@ -486,11 +562,34 @@ class SubagentOrchestrator:
             if fix_written:
                 newly_written.extend(fix_written)
 
-            if fixed:
+            if fixed or fix_written:
+                # "başarısız" dönen onarım da dosya yazmış olabilir (m2b4 todoapi: fix_engine fixed=False ama
+                # app.py'yi yazdı, 18 geçen → 0; sonuç yeniden ölçülmediği için bozuk hali teslim edildi)
+                new_result = run_code_verification_tests(project_dir)
+                if (_ran_passed(new_result) or 0) < _base:
+                    # Onarım geçen testleri bozdu: geri al, sonraki denemeye geç (sıralı moddaki mandal)
+                    _restore_snapshot(project_dir, _snap)
+                    print(f"  ↩ Geri alındı: onarım geçen testleri bozdu ({_base} geçen → {_ran_passed(new_result) or 0})")
+                    if not fixed:
+                        break
+                    continue
+                verify_result = new_result
+                self._note_best(project_dir, verify_result)
+                if not fixed:
+                    break
                 log_store.resolve_error(err_id, resolver="fix_engine")
-                verify_result = run_code_verification_tests(project_dir)
             else:
                 break
+
+        if restore_best:
+            verify_result = self._restore_best(project_dir, verify_result)
+
+        if verify_result.get("error"):
+            # Son 1-3 başarısız test: hakemli fonksiyon düzeyinde onarım (sıralı moddaki son aşama)
+            from focused_repair import try_focused_repair
+            _fr = try_focused_repair(project_dir, project_brief, verify_result, model=settings.code_model)
+            if _fr is not None:
+                verify_result = _fr
 
         return (not verify_result.get("error")), fix_attempts, verify_result.get("error", ""), newly_written
 
@@ -502,6 +601,7 @@ class SubagentOrchestrator:
     ) -> dict[str, Any]:
         """Dinamik Subagent modunda projeyi inşa et."""
         start_time = time.time()
+        self._best = None   # koşu başına en iyi test durumu (_note_best / _restore_best)
         p_path = Path(project_dir).resolve()
         p_path.mkdir(parents=True, exist_ok=True)
 
@@ -553,6 +653,21 @@ class SubagentOrchestrator:
                 {"name": "tester", "role": "Doğrulama Uzmanı", "task": "Kullanım ve test doğrulamasını tamamla."},
             ]
 
+        if not isinstance(tasks, list):
+            tasks = []
+        tasks = [t for t in tasks if isinstance(t, dict)]
+        _rank = {"architect": 0, "researcher": 0, "developer": 1, "tester": 2, "debugger": 3}
+        tasks.sort(key=lambda t: _rank.get(_resolve_role_alias(str(t.get("name", ""))) or "", 1))
+        if not any(_resolve_role_alias(str(t.get("name", ""))) == "tester" for t in tasks):
+            # Testsiz plan doğrulanamaz: geliştirici rol kuralı tests/'e yazmayı yasaklar, testi tester yazar
+            from stack_rules import project_language
+            _tl = project_language(project_dir, project_brief)
+            _where = {"go": "Go tests (*_test.go next to the code, package testing)",
+                      "javascript": "node:test tests under test/*.test.js",
+                      "typescript": "tests with the runner in package.json"}.get(_tl, "pytest tests under tests/")
+            tasks.append({"name": "tester", "role": "Test Uzmanı",
+                          "task": f"Write {_where} for every function and endpoint in the request."})
+
         if progress_callback:
             progress_callback(1, len(tasks) + 2, None, "completed", {"written": [], "raw_len": len(raw_plan)})
 
@@ -579,8 +694,12 @@ class SubagentOrchestrator:
                     {"agent_name": f"{sub_name.upper()}", "role": sub_role, "task": sub_task}
                 )
 
+            code_ctx = ""
+            if _resolve_role_alias(sub_name) in ("tester", "debugger"):
+                # Tester kodu görmeden test yazıyordu (önceki çıktılar 2000 karakterle kesik)
+                code_ctx = _project_code_snapshot(project_dir)
             current_prompt = (
-                f"{accumulated_context}\n"
+                f"{accumulated_context}\n{code_ctx}"
                 f"=== SENİN ÖZEL GÖREVİN ({sub_role}) ===\n"
                 f"{sub_task}\n\n"
                 "Lütfen görevini eksiksiz yerine getir ve gereken tüm dosyaları kod blokları içinde `# filepath: ...` veya `// filepath: ...` ile üret."
@@ -651,6 +770,7 @@ class SubagentOrchestrator:
             project_brief=project_brief,
             run_id=verify_run_id,
             step_number_base=99,
+            restore_best=True,
         )
         if final_fix_written:
             all_files_written.extend(final_fix_written)

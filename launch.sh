@@ -67,6 +67,9 @@ if [ ! -f ".venv/.deps_installed" ]; then
     echo ""
 fi
 
+# 4b. Yeni arayüz için rich (eski kurulumlarda eksik olabilir)
+python -c "import rich" 2>/dev/null || pip install -q "rich>=15.0.0,<16"
+
 # 5. Codebase Memory binary kontrolü (Linux için - opsiyonel)
 CB_MEM_DIR="$SCRIPT_DIR/third_party/codebase_memory"
 if [ ! -f "$CB_MEM_DIR/codebase-memory-mcp" ]; then
@@ -98,10 +101,18 @@ if [ "$1" = "agents" ] || [ "$1" = "manage" ]; then
     exit 0
 fi
 
-# 7. Ana chat arayüzünü başlat
-echo -e "${GREEN}[BAŞLATILIYOR] chat.py${NC}"
-echo ""
-"$SCRIPT_DIR/agent_system/.venv/bin/python3" chat.py "$@"
+# 7. Arayüzü başlat: varsayılan yeni terminal istemcisi (tui.py); eski REPL için --legacy
+PY="$SCRIPT_DIR/agent_system/.venv/bin/python3"
+if [ "$1" = "--legacy" ]; then
+    shift
+    echo -e "${GREEN}[BAŞLATILIYOR] chat.py (eski arayüz)${NC}"
+    echo ""
+    "$PY" chat.py "$@"
+else
+    echo -e "${GREEN}[BAŞLATILIYOR] tui.py${NC}"
+    echo ""
+    "$PY" tui.py "$@"
+fi
 EXIT_CODE=$?
 
 echo ""

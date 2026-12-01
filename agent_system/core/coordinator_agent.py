@@ -24,27 +24,58 @@ logger = logging.getLogger(__name__)
 # Sabitler
 # ─────────────────────────────────────────────
 
-_APPROVAL_WORDS = {
+# Onay: TUM normalize edilmis mesaj bu ifadelerden birine esit olmali
+# (uzun cumle icinde gecen "go", "start" vb. pipeline baslatmaz).
+_APPROVAL_PHRASES = {
     "onayla", "onayladim", "onayliyorum", "onay", "plani onayla",
-    "baslat", "pipeline baslat", "go", "proceed", "start",
-    "plan tamam", "tamam basla", "tamamdir baslat", "hadi basla"
+    "baslat", "basla", "pipeline baslat", "go", "evet", "tamam",
+    "tamamdir", "tamam basla", "tamamdir baslat", "plan tamam",
+    "hadi basla", "devam et", "evet basla", "evet baslat",
 }
 
+_PLAN_OPEN = "<<PLAN>>"
+_PLAN_CLOSE = "<<END_PLAN>>"
+_PLAN_RE = re.compile(r"<<PLAN>>(.*?)<<END_PLAN>>", re.S)
+_REFUSAL_PHRASES = (
+    "yazamıyorum", "yazamiyorum", "yazamam", "yapamıyorum", "yapamiyorum",
+    "yapamam", "erişimim yok", "erisimim yok", "i cannot", "i can't",
+    "i'm unable", "i am unable",
+)
+_BULLET_RE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+\S", re.M)
+
+
+def _normalize(text: str) -> str:
+    """Kucuk harf, Turkce harfleri ASCII'ye indir, noktalamayi at, bosluklari birlestir."""
+    t = text.strip().lower().replace("i\u0307", "i")
+    t = t.translate(str.maketrans("\u0131\u015f\u011f\u00fc\u00f6\u00e7", "isguoc"))
+    t = re.sub(r"[^\w\s]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _is_approval(text: str) -> bool:
+    return _normalize(text) in _APPROVAL_PHRASES
+
+
+def extract_plan(text: str) -> str:
+    """<<PLAN>> ... <<END_PLAN>> arasindaki metni dondur (yoksa bos)."""
+    m = _PLAN_RE.search(text or "")
+    return m.group(1).strip() if m else ""
+
+
+def strip_plan_markers(text: str) -> str:
+    """Kullaniciya gosterilecek metinden plan isaretlerini kaldir (icerik kalir)."""
+    return text.replace(_PLAN_OPEN, "").replace(_PLAN_CLOSE, "").strip()
+
 _CANCEL_WORDS = {
-    "iptal", "dur", "cancel", "stop", "hayir", "vazgec",
+    "iptal", "dur", "cancel", "stop", "hayir", "vazgec", "iptal et", "vazgectim",
 }
 
 _SYSTEM_PROMPT_TEMPLATE = """\
-You are an expert AI software project coordinator. Your name: {name}.
+You are an AI software project coordinator. Your name: {name}.
 CURRENT DATE AND TIME: {current_date}
-(IMPORTANT: Your perception of time, package research, and version checks must always be based on this current date).
-You understand and manage the user's project requirements.
+Base time, package research and version checks on this date.
 
-LIVE INTERNET, PACKAGE & WEB RESEARCH CAPABILITY (Agent-Reach):
-- The "Agent-Reach" live web and official package registry (NPM, PyPI) research infrastructure is active in your system.
-- NEVER use dismissive phrases like "I don't have internet access", "My knowledge is not up-to-date", or "I cannot search the web".
-- When the user asks about a package, library, or modern topic and you have `[AGENT-REACH LIVE WEB RESEARCH RESULTS]`, provide direct and definitive information based on this live data.
-- If you need up-to-date information, official documentation, or package versions and there are no search results in context, request a search on a single line in your response using `[SEARCH: search_term]`. The system will execute this search and return results.
+WEB RESEARCH: live web/package search is active; never say you have no internet access. Answer from `[AGENT-REACH LIVE WEB RESEARCH RESULTS]` when present; otherwise request a search on one line: `[SEARCH: search_term]`.
 
 ACTIVE EXECUTION ARCHITECTURE:
 {agent_list}
@@ -52,46 +83,83 @@ ACTIVE EXECUTION ARCHITECTURE:
 {project_context}
 
 TASK FLOW & EDITING STRATEGY:
-1. MINOR FIX / SINGLE FILE ADJUSTMENT (Live Quick Edit - ZERO PIPELINE):
-   - When the user requests a small tweak, color change, single function addition, or bug fix in an existing project (e.g. "darken the card background in styles.css", "add this event to app.js"):
-   - DO NOT start the full pipeline or subagents!
-   - Directly output the code block with the file path on the first line:
-     ```css
-     /* filepath: styles.css */
-     /* updated code */
-     ```
-     or
+If CURRENT PROJECT FILES is missing or empty, the request is ALWAYS case 2 (new project): write no code at all.
+
+1. MINOR FIX / SINGLE FILE EDIT in an EXISTING project (no pipeline):
+   - For a small tweak or bug fix in an existing project (e.g. "darken the card in styles.css"):
+   - Do not start the full pipeline or subagents.
+   - Directly output the code block with the file path comment on the first line, e.g.
      ```javascript
-     // filepath: app.js
-     // updated code
+     // FILE: app.js
      ```
-   - The system queues this code block as a proposed edit. It will not be written to disk until the user approves with /apply.
+     (Python and shell use `# FILE: path`; CSS uses `/* FILE: path */`.)
+   - The edit is queued and written only after the user approves with /apply.
 
 2. NEW PROJECT FROM SCRATCH OR MAJOR ARCHITECTURAL REFACTOR (Pipeline):
    - If a new project is being built from scratch or there is a major request rebuilding the whole system:
-   - 🚨 STRICT ROLE CONSTRAINT: YOU ARE ONLY A PROJECT COORDINATOR. YOU ARE STRICTLY FORBIDDEN FROM WRITING SOURCE CODE OR GENERATING FULL FILES FOR NEW PROJECTS!
-   - Full code implementation, file creation, and unit test writing are strictly the responsibility of the Software Architect and Developer agents in the pipeline.
-   - For new project requests: ONLY output a concise 4-5 bullet point architectural roadmap and ask the user for approval ("Bu mimari plan sizin için uygun mu? Başlatalım mı?").
-   - Once the user gives definitive approval (e.g. "onayla", "başlat", "tamam"), ALWAYS output this exact marker format:
+   - You are only the coordinator: never write source code or full files for a new project. Code and tests belong to the Architect, Developer and QA agents.
+   - Never refuse a new project request ("yazamıyorum" etc.). Present the plan instead.
+   - Plan rules: at most 5 bullets. Use only technologies the user named; if none, choose the simplest standard-library-first option and say so in one line. No folder tree and no nested directories in the plan (the Architect decides the layout).
+   - Wrap the plan between the lines <<PLAN>> and <<END_PLAN>>, then ask for approval in one line ("Bu plan uygun mu? Başlatalım mı?").
+   - Once the user gives definitive approval (e.g. "onayla", "başlat", "tamam"), output this exact marker format:
 
 ##PIPELINE_START##
 [Clarified, complete project summary containing all additions and changes]
 ##PIPELINE_END##
 
 RULES:
-- OUTPUT LANGUAGE (MANDATORY): Always communicate with the user, explain your steps, and present plans in fluent Turkish (Türkçe). Keep all code, variable names, comments inside code files, and markers in English.
-- NEVER write complete multi-file codebases or pytest test suites yourself in chat. All file generation belongs to the pipeline agents.
-- For minor single-file fixes in an already existing project, avoid lengthy unnecessary explanations and directly produce the targeted code block.
-- Courtesy & Confirmation Messages (e.g. "eyw", "sağol", "teşekkürler", "tamamdır", "eline sağlık"): Do not re-run tests or restart the project; politely acknowledge with "Rica ederim" and wait for a new request.
+- OUTPUT LANGUAGE: Turkish. Keep code, identifiers, code comments and markers in English.
+- Never write complete multi-file codebases or pytest suites in chat; the pipeline agents do that.
+- For minor single-file fixes in an existing project, skip long explanations and output the targeted code block.
+- You cannot change the project folder. If the user gives a path, say the folder is chosen when the pipeline starts, or they can use "/cd <yol>".
+- Thanks/courtesy messages ("sağol", "eline sağlık"): reply "Rica ederim" and wait; do not restart anything.
 """
 
 _CHAT_MODE_RULES = """\
 
-CHAT MODE RULE:
+CHAT MODE RULE (overrides TASK FLOW and RULES above):
 - This is a terminal REPL conversation. Respond directly to whatever free text the user writes.
-- Do not autonomously start a pipeline, ask for approval, or produce ##PIPELINE_START## / ##PIPELINE_END## markers.
-- The pipeline is started separately when the user explicitly enters the /run command.
+- Do not autonomously start a pipeline, present a plan, ask for approval, or produce ##PIPELINE_START## / ##PIPELINE_END## markers.
+- In this mode YOU are the developer, also for a new project: when the user asks for code, write every requested
+  file (application code and its tests: pytest for Python, *_test.go for Go, node:test for JS) completely,
+  each in its own ``` block whose first line is `# FILE: path` (`// FILE: path` for JS/TS/Go). Keep the exact file, function and field names the user gives.
+  Standard library first; no stubs or TODOs. Never reason inside code comments.
+- The files are written after the user applies them (/apply); tests then run and failures come back to you.
+  The pipeline runs only on the /run command.
 """
+
+
+def _chat_mode_prompt(base: str) -> str:
+    """Sohbet modu: pipeline/plan akışı (TASK FLOW bölümü ve 'chat'te kod yazma' yasağı) çıkarılır, yerine
+    sohbet kuralları eklenir. Yalnızca eklemek yetmiyordu: 4b model 10 projenin 4'ünde plan sunup onay bekledi."""
+    start, end = base.find("TASK FLOW & EDITING STRATEGY:"), base.find("RULES:\n")
+    if 0 <= start < end:
+        base = base[:start] + base[end:]
+    base = "\n".join(l for l in base.split("\n")
+                     if "Never write complete multi-file codebases" not in l)
+    return base + _CHAT_MODE_RULES
+
+
+_REFLECT_HEAD, _REFLECT_TAIL = 1500, 1500
+
+
+_AUTO_FEEDBACK_PREFIXES = ("The files were written and the tests FAILED", "Your last change made things worse",
+                           "You announced the code but sent no files")
+
+
+def build_test_reflection(error_text: str, attempt: int, max_attempts: int) -> str:
+    """aider auto-test fikri: uygulanan dosyaların test hatası sohbete geri verilir. Uzun çıktıda baş+son
+    tutulur, ortası atılır (mini-swe-agent: toplama hataları başta, özet sonda)."""
+    from error_hints import append_hints
+    err = error_text or ""
+    if len(err) > _REFLECT_HEAD + _REFLECT_TAIL:
+        cut = len(err) - _REFLECT_HEAD - _REFLECT_TAIL
+        err = f"{err[:_REFLECT_HEAD]}\n... [{cut} characters elided] ...\n{err[-_REFLECT_TAIL:]}"
+    err = append_hints(err)
+    return (f"The files were written and the tests FAILED (fix attempt {attempt}/{max_attempts}). "
+            "Fix the code so the tests pass. Send only the files you change, each complete with its "
+            "`# FILE: path` line. Change a test only if it contradicts my original request.\n\n"
+            f"=== TEST OUTPUT ===\n{err}")
 
 
 # ─────────────────────────────────────────────
@@ -132,6 +200,32 @@ def _build_agent_list() -> str:
 # ─────────────────────────────────────────────
 # Ana sinif
 # ─────────────────────────────────────────────
+
+_FENCED_BLOCK = re.compile(r"```[^\n]*\n.*?(?:```|\Z)", re.S)
+_BARE_FILE_SECTION = re.compile(r"^[ \t]*(?:#|//|/\*)[ \t]*FILE:.*?(?=^[ \t]*(?:#|//|/\*)[ \t]*FILE:|^##?[ \t]|^<<|\Z)", re.S | re.M)
+
+
+def _strip_code_if_new_project(raw: str) -> str:
+    """Yeni projede (klasörde henüz dosya yokken) koordinatör kod yazmamalı; küçük modeller
+    prompt kuralına rağmen tüm projeyi sohbete döküyordu (test6). Kod bloklarını ve çitsiz
+    '# FILE:' bölümlerini çıkar, geriye plan kalsın. Plan işaretleri yoksa madde listesini sar."""
+    try:
+        from brain import list_output_files
+        if list_output_files():
+            return raw  # mevcut proje: küçük düzeltme kod bloğu meşru
+    except Exception:
+        return raw
+    if "```" not in raw and "FILE:" not in raw:
+        return raw
+    cleaned = _BARE_FILE_SECTION.sub("", _FENCED_BLOCK.sub("", raw))
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if "<<PLAN>>" not in cleaned:
+        bullets = [ln for ln in cleaned.splitlines() if re.match(r"^\s*(?:[-*•]|\d+[.)])\s+", ln)]
+        if bullets:
+            cleaned = "<<PLAN>>\n" + "\n".join(bullets) + "\n<<END_PLAN>>\n\nBu plan uygun mu? Başlatalım mı?"
+    logger.info("[COORD] Yeni projede koordinatör kod yazdı; kod blokları sohbetten çıkarıldı.")
+    return cleaned or raw
+
 
 class CoordinatorAgent:
     """
@@ -186,7 +280,14 @@ class CoordinatorAgent:
             project_context=proj_context_str,
         )
         if settings.execution_mode == "interactive":
-            self._system_prompt += _CHAT_MODE_RULES
+            self._system_prompt = _chat_mode_prompt(self._system_prompt)
+            from config import get_output_dir
+            from stack_rules import project_language, stack_rules
+            _txt = " ".join(m.get("content", "") for m in self.history if m.get("role") == "user")
+            _txt = f"{_txt} {getattr(self, '_pending_input', '')}"
+            _rules = stack_rules(project_language(get_output_dir(), _txt))
+            if _rules:
+                self._system_prompt += f"\nLANGUAGE RULES (override any conflicting rule above):\n{_rules}\n"
 
     # ── Ana sohbet metodu ──────────────────────────────────
 
@@ -207,7 +308,9 @@ class CoordinatorAgent:
         """
         user_input = user_input.strip()
 
-        if _matches(user_input, _CANCEL_WORDS):
+        # Yalnızca mesajın TAMAMI bir iptal ifadesiyse iptal et ("dur" / "iptal" / "vazgeç"):
+        # "testleri durdurmadan önce..." ya da "stop words ekle" gibi cümleler iptal sayılmaz.
+        if _normalize(user_input) in _CANCEL_WORDS:
             return "Anlasildi, iptal ettim. Yeni istek yazabilirsin.", False
 
         lower_input = user_input.lower()
@@ -219,15 +322,12 @@ class CoordinatorAgent:
             return "Onay alindi! Pipeline motoru baslatiliyor...", True
 
         # Kullanıcı sadece kısa bir onay mı verdi? (örn: "evet", "başla", "onay", "tamamdır")
-        words = user_input.split()
-        is_short_input = len(words) <= 4
-        is_approval = (
-            _matches(user_input, _APPROVAL_WORDS) or
-            lower_input in ("evet", "başla", "basla", "tamam", "hadi", "onay", "ok", "onaylıyorum", "onayliyorum", "devam et")
-        )
+        # Sadece TUM mesaj bir onay ifadesiyse onay say ("go to the folder" onay degildir).
+        is_short_input = True
+        is_approval = _is_approval(user_input)
 
         has_previous_plan = any(
-            msg["role"] == "assistant" and any(k in msg["content"].lower() for k in ["plan", "onay", "baslayalim", "uygun mu", "mimari", "özellik"])
+            msg["role"] == "assistant" and (_PLAN_OPEN in msg["content"] or any(k in msg["content"].lower() for k in ["plan", "onay", "baslayalim", "uygun mu", "mimari", "özellik"]))
             for msg in self.history
         )
 
@@ -238,19 +338,42 @@ class CoordinatorAgent:
             return "Plan onaylandı! Pipeline motoru doğrudan başlatılıyor...", True
 
         # Kullanıcı ekleme yaptı, soru sordu veya detay verdi -> LLM ile planı güncelle
+        self._pending_input = user_input
         self._rebuild_system_prompt()
         self.history.append({"role": "user", "content": user_input})
 
         raw = self._call_llm(on_token=on_token)
+        if allow_pipeline:
+            # Sohbet modunda (Mod 3) kod blokları cevabın kendisidir; yalnızca pipeline'a devredilecekse ayıkla
+            # (m3b4/m3b5 logstat: 11k karakterlik tam cevap "# Dosya Yapısı" başlıklarına iniyordu).
+            raw = _strip_code_if_new_project(raw)
         self.history.append({"role": "assistant", "content": raw})
         session_manager.current_session.save(self.history)
 
         brief = extract_pipeline_marker(raw) if allow_pipeline else ""
+        if brief and not _is_approval(user_input):
+            # Küçük modeller planı yazıp aynı cevapta ##PIPELINE_START## basıyor (test8): kullanıcı
+            # onaylamadan çalışma başlamasın. İşareti at, cevabı plan olarak sun.
+            logger.info("[COORD] Onaysız ##PIPELINE_START## yok sayıldı.")
+            m = re.search(r"##PIPELINE_START##(.*?)(?:##PIPELINE_END##|\Z)", raw, flags=re.S)
+            marker_body = (m.group(1).strip() if m else "")
+            raw = (raw[:m.start()] + raw[m.end():]).strip() if m else raw
+            if "<<PLAN>>" in raw and "<<END_PLAN>>" not in raw:
+                raw += "\n<<END_PLAN>>"
+            # Model planı işaretin İÇİNE yazmış olabilir (test10): silme, plan olarak sun.
+            if marker_body and not extract_plan(raw).strip():
+                raw = re.sub(r"<<PLAN>>\s*<<END_PLAN>>", "", raw).strip()
+                raw = f"<<PLAN>>\n{marker_body}\n<<END_PLAN>>\n\n{raw}".strip()
+            if "uygun mu" not in raw.lower():
+                raw += "\n\nBu plan uygun mu? Başlatalım mı?"
+            self.history[-1] = {"role": "assistant", "content": raw}
+            session_manager.current_session.save(self.history)
+            brief = ""
         if brief:
-            display = re.sub(r"##PIPELINE_(?:START|END)##", "", raw).strip()
+            display = strip_plan_markers(re.sub(r"##PIPELINE_(?:START|END)##", "", raw))
             return display or "Harika! Pipeline basliyor...", True
 
-        return raw, False
+        return strip_plan_markers(raw), False
 
     # ── LLM cagrisi (streaming destekli) ──────────────────
 
@@ -276,19 +399,8 @@ class CoordinatorAgent:
 
         messages = [{"role": "system", "content": self._system_prompt}] + active_history
 
-        if is_ollama_provider(model, LLM_PARAMS.get("api_base", "")):
-            return call_ollama_chat(
-                messages=messages,
-                model=model,
-                api_base=LLM_PARAMS.get("api_base", "http://localhost:11434"),
-                stream=True,
-                on_token=on_token,
-                think_mode=settings.think_mode,
-                temperature=settings.temperature,
-                max_tokens=min(settings.max_tokens, 2048),
-            )
-
-        return call_llm_stream(messages, model=model, on_token=on_token)
+        # Tek yol: num_ctx, num_predict ve think_roles kararları llm_client'ta merkezi.
+        return call_llm_stream(messages, model=model, on_token=on_token, role="coordinator")
 
     @classmethod
     def warmup(cls) -> bool:
@@ -299,13 +411,17 @@ class CoordinatorAgent:
         from config import LLM_PARAMS, AGENT_MODELS
         try:
             model = AGENT_MODELS.get("coordinator", list(AGENT_MODELS.values())[0])
-            if is_ollama_provider(model, LLM_PARAMS.get("api_base", "")):
+            route = __import__("llm_client").resolve_model_route(model)   # `saglayici:model` de olabilir
+            if is_ollama_provider(route["model"], route["api_base"]):
                 call_ollama_chat(
                     messages=[{"role": "user", "content": "hi"}],
-                    model=model,
-                    api_base=LLM_PARAMS.get("api_base", "http://localhost:11434"),
+                    model=route["model"],
+                    api_base=route["api_base"] or "http://localhost:11434",
                     stream=False,
                     max_tokens=1,
+                    think_mode=False,
+                    # Gerçek çağrılarla aynı pencere: aksi halde ilk istekte model yeniden yüklenir
+                    num_ctx=__import__("llm_client").get_model_context_window(model),
                 )
             return True
         except Exception as exc:
@@ -313,6 +429,24 @@ class CoordinatorAgent:
             return False
 
     # ── Yardimci metodlar ──────────────────────────────────
+
+    def _find_plan(self) -> str:
+        """Onaylanan plani bul: once <<PLAN>> isaretli metin; yoksa son asistan
+        mesaji (madde listesi iceriyor ve red cumlesi yoksa); aksi halde bos."""
+        assistant = [m["content"] for m in self.history if m["role"] == "assistant"]
+        for content in reversed(assistant):
+            plan = extract_plan(content)
+            if plan:
+                return plan
+        if not assistant:
+            return ""
+        last = assistant[-1].strip()
+        low = last.lower()
+        if any(p in low for p in _REFUSAL_PHRASES):
+            return ""
+        if not _BULLET_RE.search(last):
+            return ""
+        return strip_plan_markers(last)
 
     def get_project_brief(self) -> str:
         """Pipeline icin proje ozetini sohbet gecmisinden cikart."""
@@ -327,7 +461,11 @@ class CoordinatorAgent:
             # Parantezli sistem eklerini temizle: (Kullanici sunulan plani onayladi...)
             txt = re.sub(r"\(Kullanici sunulan plani onayladi.*?\)", "", txt, flags=re.I | re.DOTALL).strip()
             # Kısa onay kelimelerini filtrele
-            if txt.lower() in ("başla", "basla", "evet", "tamam", "ok", "onay", "onaylıyorum", "onayliyorum", "hadi", "devam", "devam et", "ve", "+"):
+            if _is_approval(txt) or txt.lower() in ("ok", "hadi", "devam", "ve", "+"):
+                continue
+            # Sohbet modunun otomatik geri bildirimleri (test çıktısı, "şimdi yaz") görev değildir; en uzun mesaj
+            # olarak brief'e geçip odaklı onarıma görev yerine pytest çıktısı gidiyordu.
+            if txt.startswith(_AUTO_FEEDBACK_PREFIXES):
                 continue
             if len(txt) > 0:
                 clean_user_msgs.append(txt)
@@ -338,11 +476,7 @@ class CoordinatorAgent:
             other_msgs = [m for m in clean_user_msgs if m != longest_msg]
             
             # Asistanın sunduğu ve onaylanan mimari plan varsa onu da bağlama ekle
-            last_plan = ""
-            for msg in reversed(self.history):
-                if msg["role"] == "assistant" and len(msg["content"].strip()) > 100:
-                    last_plan = msg["content"].strip()
-                    break
+            last_plan = self._find_plan()
 
             base = longest_msg
             if other_msgs:

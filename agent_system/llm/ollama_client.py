@@ -26,6 +26,20 @@ def is_ollama_provider(model: str, api_base: str = "") -> bool:
     return "ollama" in m or "localhost:11434" in b or "127.0.0.1:11434" in b
 
 
+REPEAT_LIMIT = 3
+
+
+def _repetition_hit(lines: list, counts: dict) -> bool:
+    """Tamamlanan satırlarda aynı uzun (>=20 karakter) yorum satırı REPEAT_LIMIT kez geçti mi?"""
+    for line in lines:
+        s = line.strip()
+        if len(s) >= 20 and s.startswith(("#", "//")):
+            counts[s] = counts.get(s, 0) + 1
+            if counts[s] >= REPEAT_LIMIT:
+                return True
+    return False
+
+
 def call_ollama_chat(
     messages: list[dict],
     model: str,
@@ -63,6 +77,8 @@ def call_ollama_chat(
         "messages": messages,
         "stream": True,
         "options": options,
+        # Think kapaliysa modele de acikca bildir (qwen3.x varsayilan olarak dusunur)
+        "think": bool(think_mode),
     }
 
     req = urllib.request.Request(
@@ -74,7 +90,13 @@ def call_ollama_chat(
 
     full_chunks: list[str] = []
     think_chunks: list[str] = []
+    # Tekrar döngüsü koruması (OpenHands "monologue" tespiti fikri): küçük modeller kod yorumlarında aynı
+    # cümleleri döndürüp num_predict'i bitiriyor (b21/b22 sepet: 214 satırın 150'si yorum). Aynı uzun yorum
+    # satırı REPEAT_LIMIT kez gelince üretim kesilir; kesik blok yazım yolunda kurtarılır.
+    line_buf = ""
+    comment_counts: dict = {}
     inside_think_tag = False
+    done_reason = ""
 
     try:
         with urllib.request.urlopen(req, timeout=900) as resp:
@@ -124,8 +146,19 @@ def call_ollama_chat(
                             full_chunks.append(content_token)
                             if on_token:
                                 on_token(content_token, "content")
+                            line_buf += content_token
+                            if "\n" in line_buf:
+                                *done_lines, line_buf = line_buf.split("\n")
+                                if _repetition_hit(done_lines, comment_counts):
+                                    done_reason = "repetition"
+                                    logger.warning("Ollama: tekrar döngüsü (aynı yorum satırı %d kez); üretim kesildi.",
+                                                   REPEAT_LIMIT)
+                                    if on_token:
+                                        on_token("\n[tekrar döngüsü algılandı, üretim kesildi]\n", "thinking")
+                                    break
 
                 if chunk.get("done", False):
+                    done_reason = chunk.get("done_reason") or ""
                     break
 
     except KeyboardInterrupt:
@@ -140,6 +173,16 @@ def call_ollama_chat(
         ) from err
 
     res = "".join(full_chunks).strip()
+    if think_mode and (not res or done_reason == "length"):
+        # Dusunce num_predict butcesini yedi: cevap hic yok ya da yarida kesildi (test14: tasarim 235 karakterde
+        # kesildi). Yarim cevabi/dusunceyi dondurmek yerine think kapali bir kez tekrar dene.
+        logger.warning("Ollama: think modunda cevap %s (%d karakter); think kapali tekrar deneniyor.",
+                       "kesildi" if res else "bos", len(res))
+        if on_token:
+            on_token("\n[düşünce bütçesi doldu, düşünmeden yeniden deneniyor]\n", "thinking")
+        return call_ollama_chat(messages=messages, model=model, api_base=api_base, stream=stream,
+                                on_token=on_token, think_mode=False, temperature=temperature,
+                                max_tokens=max_tokens, num_ctx=num_ctx, top_p=top_p, top_k=top_k)
     if not res and think_chunks:
         # Eğer ana content boş ama model thinking üretmişse thinking içeriğini dön
         res = "".join(think_chunks).strip()
